@@ -1,0 +1,16 @@
+torch>=2.7
+triton
+huggingface_hub
+numpy
+tqdm
+trimesh
+pymeshlab
+meshlib
+pillow
+scipy
+scikit-image
+einops
+onnxruntime-gpu
+safetensors
+gguf
+git+https://github.com/NVlabs/nvdiffrast

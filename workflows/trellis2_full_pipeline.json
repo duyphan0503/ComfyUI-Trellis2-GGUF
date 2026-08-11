@@ -1,0 +1,168 @@
+{
+  "last_node_id": 8,
+  "last_link_id": 10,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "Trellis2ModelOptimizer",
+      "pos": [50, 200],
+      "size": [350, 220],
+      "properties": {},
+      "widgets_values": ["full", "fast", "auto", "auto", "auto", "auto", true, true],
+      "outputs": [
+        {"name": "bundle", "type": "TRELLIS2_BUNDLE", "links": [1, 3, 5, 7], "slot_index": 0},
+        {"name": "summary", "type": "STRING", "links": null, "slot_index": 1}
+      ]
+    },
+    {
+      "id": 2,
+      "type": "LoadImage",
+      "pos": [50, 500],
+      "size": [300, 300],
+      "properties": {},
+      "widgets_values": ["example.png", "image"],
+      "outputs": [
+        {"name": "IMAGE", "type": "IMAGE", "links": [2], "slot_index": 0},
+        {"name": "MASK", "type": "MASK", "links": null, "slot_index": 1}
+      ]
+    },
+    {
+      "id": 3,
+      "type": "Trellis2ImageEncoder",
+      "pos": [500, 350],
+      "size": [300, 130],
+      "properties": {},
+      "widgets_values": ["auto"],
+      "inputs": [
+        {"name": "image", "type": "IMAGE", "link": 2},
+        {"name": "bundle", "type": "TRELLIS2_BUNDLE", "link": 1}
+      ],
+      "outputs": [
+        {"name": "image_features", "type": "TRELLIS2_IMG_FEAT", "links": [4, 6, 8], "slot_index": 0}
+      ]
+    },
+    {
+      "id": 4,
+      "type": "Trellis2SparseStructure",
+      "pos": [900, 200],
+      "size": [300, 160],
+      "properties": {},
+      "widgets_values": [12, 7.5, 42],
+      "inputs": [
+        {"name": "bundle", "type": "TRELLIS2_BUNDLE", "link": 3},
+        {"name": "image_features", "type": "TRELLIS2_IMG_FEAT", "link": 4}
+      ],
+      "outputs": [
+        {"name": "sparse_structure", "type": "TRELLIS2_SPARSE", "links": [9], "slot_index": 0}
+      ]
+    },
+    {
+      "id": 5,
+      "type": "Trellis2ShapeGeneration",
+      "pos": [1300, 200],
+      "size": [300, 180],
+      "properties": {},
+      "widgets_values": [12, 7.5, 42],
+      "inputs": [
+        {"name": "bundle", "type": "TRELLIS2_BUNDLE", "link": 5},
+        {"name": "image_features", "type": "TRELLIS2_IMG_FEAT", "link": 6},
+        {"name": "sparse_structure", "type": "TRELLIS2_SPARSE", "link": 9}
+      ],
+      "outputs": [
+        {"name": "shape_latents", "type": "TRELLIS2_SHAPE_LAT", "links": [10], "slot_index": 0},
+        {"name": "mesh", "type": "TRELLIS2_MESH", "links": [11], "slot_index": 1}
+      ]
+    },
+    {
+      "id": 6,
+      "type": "Trellis2TextureGeneration",
+      "pos": [1700, 200],
+      "size": [300, 180],
+      "properties": {},
+      "widgets_values": [12, 1.0, 42],
+      "inputs": [
+        {"name": "bundle", "type": "TRELLIS2_BUNDLE", "link": 7},
+        {"name": "image_features", "type": "TRELLIS2_IMG_FEAT", "link": 8},
+        {"name": "shape_latents", "type": "TRELLIS2_SHAPE_LAT", "link": 10},
+        {"name": "mesh", "type": "TRELLIS2_MESH", "link": 11}
+      ],
+      "outputs": [
+        {"name": "textured_mesh", "type": "TRELLIS2_MESH", "links": [12], "slot_index": 0}
+      ]
+    },
+    {
+      "id": 7,
+      "type": "Trellis2MeshPostProcess",
+      "pos": [2100, 200],
+      "size": [300, 180],
+      "properties": {},
+      "widgets_values": [true, 3, true, false, 10000],
+      "inputs": [
+        {"name": "mesh", "type": "TRELLIS2_MESH", "link": 12}
+      ],
+      "outputs": [
+        {"name": "mesh", "type": "TRELLIS2_MESH", "links": [13], "slot_index": 0}
+      ]
+    },
+    {
+      "id": 8,
+      "type": "Trellis2GLBExport",
+      "pos": [2500, 200],
+      "size": [300, 150],
+      "properties": {},
+      "widgets_values": ["trellis2_output", ""],
+      "inputs": [
+        {"name": "mesh", "type": "TRELLIS2_MESH", "link": 13}
+      ],
+      "outputs": [
+        {"name": "file_path", "type": "STRING", "links": null, "slot_index": 0},
+        {"name": "preview", "type": "IMAGE", "links": null, "slot_index": 1}
+      ]
+    }
+  ],
+  "links": [
+    [1, 1, 0, 3, 1, "TRELLIS2_BUNDLE"],
+    [2, 2, 0, 3, 0, "IMAGE"],
+    [3, 1, 0, 4, 0, "TRELLIS2_BUNDLE"],
+    [4, 3, 0, 4, 1, "TRELLIS2_IMG_FEAT"],
+    [5, 1, 0, 5, 0, "TRELLIS2_BUNDLE"],
+    [6, 3, 0, 5, 1, "TRELLIS2_IMG_FEAT"],
+    [7, 1, 0, 6, 0, "TRELLIS2_BUNDLE"],
+    [8, 3, 0, 6, 1, "TRELLIS2_IMG_FEAT"],
+    [9, 4, 0, 5, 2, "TRELLIS2_SPARSE"],
+    [10, 5, 0, 6, 2, "TRELLIS2_SHAPE_LAT"],
+    [11, 5, 1, 6, 3, "TRELLIS2_MESH"],
+    [12, 6, 0, 7, 0, "TRELLIS2_MESH"],
+    [13, 7, 0, 8, 0, "TRELLIS2_MESH"]
+  ],
+  "groups": [
+    {
+      "title": "🔧 Model Setup",
+      "bounding": [30, 140, 400, 300],
+      "color": "#3f789e"
+    },
+    {
+      "title": "👁️ Vision Encoding",
+      "bounding": [480, 290, 350, 200],
+      "color": "#4a9eff"
+    },
+    {
+      "title": "⚡ 3-Stage Generation Pipeline",
+      "bounding": [880, 140, 1180, 280],
+      "color": "#ff6b6b"
+    },
+    {
+      "title": "📦 Export",
+      "bounding": [2080, 140, 760, 280],
+      "color": "#50c878"
+    }
+  ],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.7,
+      "offset": [0, 0]
+    }
+  },
+  "version": 0.4
+}

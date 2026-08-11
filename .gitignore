@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+.env
+.venv/
+
+# Test outputs (large files, model outputs)
+scratch/output/
+scratch/*.jpg
+scratch/*.png
+scratch/*.glb
+scratch/*.obj
+scratch/*.mtl
+
+# Model weight files (too large for git)
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+
+# Logs and temp
+*.log
+*.tmp
+/tmp/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Antigravity agent files
+.agents/

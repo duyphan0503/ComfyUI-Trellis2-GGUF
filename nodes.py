@@ -174,6 +174,7 @@ class Trellis2ImagePreprocessor:
             },
             "optional": {
                 "mask": ("MASK",),
+                "resolution": (("original (Source/1024)", 1024, 2048, 512), {"default": "original (Source/1024)"}),
                 "threshold": ("FLOAT", {"default": 0.50, "min": 0.0, "max": 1.0, "step": 0.01}),
                 "padding_percent": ("FLOAT", {"default": 0.10, "min": 0.0, "max": 0.40, "step": 0.02}),
                 "smooth_edges": ("BOOLEAN", {"default": True}),
@@ -190,16 +191,28 @@ class Trellis2ImagePreprocessor:
         image,
         device="cuda",
         mask=None,
+        resolution="original (Source/1024)",
         threshold=0.50,
         padding_percent=0.10,
         smooth_edges=True,
     ):
         extract_smart_foreground = _runtime_module("bg_remover").extract_smart_foreground
 
+        res_str = "original"
+        if isinstance(resolution, (int, float)):
+            res_str = str(int(resolution))
+        elif "1024" in str(resolution) and "original" not in str(resolution).lower():
+            res_str = "1024"
+        elif "2048" in str(resolution):
+            res_str = "2048"
+        elif "512" in str(resolution):
+            res_str = "512"
+
         out_img, out_mask = extract_smart_foreground(
             image=image,
             external_mask=mask,
             device=device,
+            target_resolution=res_str,
             threshold=threshold,
             padding_percent=padding_percent,
             smooth_edges=smooth_edges,

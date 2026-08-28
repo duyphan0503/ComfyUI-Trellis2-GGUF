@@ -175,22 +175,26 @@ def extract_smart_foreground(
     image: Union[torch.Tensor, np.ndarray],
     external_mask: Optional[Union[torch.Tensor, np.ndarray]] = None,
     device: str = "cuda",
+    target_resolution: Union[int, str] = "original",
     threshold: float = 0.50,
     padding_percent: float = 0.10,
     smooth_edges: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Smart background removal using RMBG-2.0 (FP16), centering, and square padding.
 
+    Maintains full 1024x1024+ native photo resolution and sharp pixel fidelity.
+
     Args:
         image: Input image [B, H, W, C] or [H, W, C] (float32 [0, 1])
         external_mask: Optional external mask tensor/array from any segmenter node
         device: "cuda", "cpu", or "auto"
+        target_resolution: "original", 1024, 2048, 512
         threshold: Binarization / cutoff threshold for mask
         padding_percent: Padding margin around centered object
-        smooth_edges: Apply edge refinement
+        smooth_edges: Apply subtle edge refinement without blurring interior
 
     Returns:
-        (out_image [1, 512, 512, 3], out_mask [1, 512, 512])
+        (out_image [1, OutH, OutW, 3], out_mask [1, OutH, OutW])
     """
     # Normalize image to numpy [H, W, C]
     if isinstance(image, torch.Tensor):
@@ -204,10 +208,10 @@ def extract_smart_foreground(
     if img_np.max() > 1.0:
         img_np = img_np / 255.0
 
-    h, w = img_np.shape[:2]
+    orig_h, orig_w = img_np.shape[:2]
     rgb = img_np[..., :3].copy()
 
-    # 1. Obtain segmentation mask
+    # 1. Obtain segmentation mask at full resolution
     if external_mask is not None:
         logger.info("Using connected external mask for background removal.")
         if isinstance(external_mask, torch.Tensor):
@@ -216,49 +220,70 @@ def extract_smart_foreground(
                 mask_np = mask_np[0]
         else:
             mask_np = np.asarray(external_mask, dtype=np.float32)
-        if mask_np.shape[:2] != (h, w):
-            mask_np = cv2.resize(mask_np, (w, h), interpolation=cv2.INTER_LINEAR)
+        if mask_np.shape[:2] != (orig_h, orig_w):
+            mask_np = cv2.resize(mask_np, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
         mask = np.clip(mask_np, 0.0, 1.0)
     else:
-        mask = run_birefnet_segmentation(rgb, device=device)
+        mask = run_birefnet_segmentation(rgb, process_res=1024, device=device)
 
-    # 2. Refine mask edges
+    # 2. Refine mask edges subtly while preserving sharp interior & silhouettes
     if smooth_edges and mask is not None:
+        # Guided/Bilateral filter preserves sharp edges and prevents blurring
         mask_u8 = (np.clip(mask, 0.0, 1.0) * 255.0).astype(np.uint8)
-        mask_u8 = cv2.medianBlur(mask_u8, 3)
+        mask_u8 = cv2.bilateralFilter(mask_u8, d=5, sigmaColor=50, sigmaSpace=50)
         mask = mask_u8.astype(np.float32) / 255.0
 
     # 3. Clean transparent background color bleeding (replace background with neutral white/gray)
     clean_rgb = rgb * mask[..., None] + (1.0 - mask[..., None]) * np.array([1.0, 1.0, 1.0], dtype=np.float32)
 
+    # Determine output resolution (Preserve 1024x1024 or input resolution!)
+    if str(target_resolution).lower() in ("original", "auto", "0", "none"):
+        out_dim = max(orig_h, orig_w)
+    else:
+        try:
+            out_dim = int(target_resolution)
+        except Exception:
+            out_dim = max(orig_h, orig_w)
+
     # 4. Center and square-pad foreground if mask is non-empty
-    fg_pixels = np.where(mask > max(0.1, threshold * 0.5))
+    fg_pixels = np.where(mask > max(0.08, threshold * 0.4))
     if len(fg_pixels[0]) > 50:
         ymin, ymax = fg_pixels[0].min(), fg_pixels[0].max()
         xmin, xmax = fg_pixels[1].min(), fg_pixels[1].max()
-        
+
         crop_rgb = clean_rgb[ymin:ymax+1, xmin:xmax+1]
         crop_mask = mask[ymin:ymax+1, xmin:xmax+1]
-        
+
         box_h, box_w = crop_rgb.shape[:2]
-        max_dim = max(box_h, box_w)
-        target_size = int(max_dim / max(1.0 - 2.0 * padding_percent, 0.2))
+        max_box_dim = max(box_h, box_w)
+        canvas_dim = int(max_box_dim / max(1.0 - 2.0 * padding_percent, 0.2))
 
-        canvas_rgb = np.ones((target_size, target_size, 3), dtype=np.float32)
-        canvas_mask = np.zeros((target_size, target_size), dtype=np.float32)
+        canvas_rgb = np.ones((canvas_dim, canvas_dim, 3), dtype=np.float32)
+        canvas_mask = np.zeros((canvas_dim, canvas_dim), dtype=np.float32)
 
-        off_y = (target_size - box_h) // 2
-        off_x = (target_size - box_w) // 2
+        off_y = (canvas_dim - box_h) // 2
+        off_x = (canvas_dim - box_w) // 2
 
         canvas_rgb[off_y:off_y+box_h, off_x:off_x+box_w] = crop_rgb
         canvas_mask[off_y:off_y+box_h, off_x:off_x+box_w] = crop_mask
 
-        # Resize to standard 512x512
-        res_rgb = cv2.resize(canvas_rgb, (512, 512), interpolation=cv2.INTER_AREA)
-        res_mask = cv2.resize(canvas_mask, (512, 512), interpolation=cv2.INTER_AREA)
+        # Resize to target dimension using high-quality Lanczos4 (sharpest interpolation)
+        if canvas_dim != out_dim:
+            res_rgb = cv2.resize(canvas_rgb, (out_dim, out_dim), interpolation=cv2.INTER_LANCZOS4)
+            res_mask = cv2.resize(canvas_mask, (out_dim, out_dim), interpolation=cv2.INTER_LANCZOS4)
+        else:
+            res_rgb = canvas_rgb
+            res_mask = canvas_mask
     else:
-        res_rgb = cv2.resize(clean_rgb, (512, 512), interpolation=cv2.INTER_AREA)
-        res_mask = cv2.resize(mask, (512, 512), interpolation=cv2.INTER_AREA)
+        if (orig_h, orig_w) != (out_dim, out_dim):
+            res_rgb = cv2.resize(clean_rgb, (out_dim, out_dim), interpolation=cv2.INTER_LANCZOS4)
+            res_mask = cv2.resize(mask, (out_dim, out_dim), interpolation=cv2.INTER_LANCZOS4)
+        else:
+            res_rgb = clean_rgb
+            res_mask = mask
+
+    res_rgb = np.clip(res_rgb, 0.0, 1.0)
+    res_mask = np.clip(res_mask, 0.0, 1.0)
 
     out_img = torch.from_numpy(res_rgb).unsqueeze(0).float()
     out_mask = torch.from_numpy(res_mask).unsqueeze(0).float()

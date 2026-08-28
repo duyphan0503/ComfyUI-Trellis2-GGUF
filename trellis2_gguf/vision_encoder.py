@@ -398,10 +398,26 @@ class DINOv3Encoder:
         Returns: [1, 3, 224, 224] normalized tensor.
         """
         if isinstance(image, torch.Tensor):
-            # Assume [B, C, H, W] or [C, H, W] float [0, 1]
-            if image.ndim == 3:
-                image = image.unsqueeze(0)
-            img = F.interpolate(image, size=(IMAGE_SIZE, IMAGE_SIZE), mode="bilinear", align_corners=False)
+            # Support ComfyUI [B, H, W, C] or [H, W, C] or [B, C, H, W] or [C, H, W]
+            if image.ndim == 4:
+                if image.shape[-1] in (1, 3, 4):
+                    image = image[..., :3].permute(0, 3, 1, 2)
+            elif image.ndim == 3:
+                if image.shape[-1] in (1, 3, 4):
+                    image = image[..., :3].permute(2, 0, 1).unsqueeze(0)
+                elif image.shape[0] in (1, 3, 4):
+                    image = image[:3].unsqueeze(0)
+                else:
+                    image = image.unsqueeze(0).unsqueeze(0)
+            elif image.ndim == 2:
+                image = image.unsqueeze(0).unsqueeze(0).repeat(1, 3, 1, 1)
+
+            if image.shape[1] == 1:
+                image = image.repeat(1, 3, 1, 1)
+            elif image.shape[1] > 3:
+                image = image[:, :3]
+
+            img = F.interpolate(image.float(), size=(IMAGE_SIZE, IMAGE_SIZE), mode="bilinear", align_corners=False)
         else:
             # PIL Image or numpy
             try:
@@ -452,10 +468,13 @@ class DINOv3Encoder:
             Feature tensor on the encoder's device.
         """
         img = self.preprocess(image)
-        use_fp16 = self.device.type == "cuda"
-        if use_fp16:
-            img = img.half()
-            self.model.half()
+        use_bf16 = self.device.type == "cuda" and torch.cuda.is_bf16_supported()
+        if use_bf16:
+            img = img.to(torch.bfloat16)
+            self.model.to(torch.bfloat16)
+        else:
+            img = img.float()
+            self.model.float()
         features = self._extract_features(img)
         if return_cls:
             features = features[:, :1]

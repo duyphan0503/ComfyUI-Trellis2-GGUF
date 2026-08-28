@@ -750,7 +750,70 @@ class Trellis2GLBExport:
 
 
 # =====================================================================
-# Node 13: Trellis2 OBJ Export
+# Node 13: Trellis2 Preview 3D (Interactive 3D View Node)
+# =====================================================================
+
+class Trellis2Preview3D:
+    """Interactive 3D viewport preview node for ComfyUI.
+
+    Accepts a 3D mesh or a GLB/OBJ model file path, generates an interactive
+    3D viewport in ComfyUI, and outputs the file path and render preview.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {},
+            "optional": {
+                "mesh": (TRELLIS2_MESH_TYPE,),
+                "model_file": ("STRING", {"default": "", "forceInput": True}),
+                "filename_prefix": ("STRING", {"default": "trellis2_preview"}),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "IMAGE")
+    RETURN_NAMES = ("file_path", "preview")
+    FUNCTION = "preview_3d"
+    CATEGORY = "Trellis2-GGUF"
+    OUTPUT_NODE = True
+
+    def preview_3d(self, mesh=None, model_file="", filename_prefix="trellis2_preview"):
+        mesh_utils = _runtime_module("mesh_utils")
+        export_glb, render_preview = mesh_utils.export_glb, mesh_utils.render_preview
+
+        try:
+            import folder_paths
+            output_dir = Path(folder_paths.get_output_directory())
+        except ImportError:
+            output_dir = Path.cwd() / "output"
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        if mesh is not None:
+            timestamp = int(time.time())
+            filename = f"{filename_prefix}_{timestamp}.glb"
+            output_path = output_dir / filename
+            file_path = export_glb(mesh, output_path)
+
+            preview_np = render_preview(mesh, image_size=(512, 512))
+            if preview_np.dtype == np.uint8:
+                preview_np = preview_np.astype(np.float32) / 255.0
+            preview_tensor = torch.from_numpy(preview_np).unsqueeze(0)
+            if preview_tensor.shape[-1] == 4:
+                preview_tensor = preview_tensor[:, :, :, :3]
+        elif model_file and Path(model_file).exists():
+            file_path = str(Path(model_file).resolve())
+            filename = Path(model_file).name
+            preview_tensor = torch.zeros((1, 512, 512, 3), dtype=torch.float32)
+        else:
+            raise ValueError("Trellis2Preview3D requires either a 'mesh' input or a valid 'model_file' path.")
+
+        logger.info("3D Preview active for: %s", file_path)
+        return {"ui": {"model_file": [filename], "files": [{"filename": filename, "subfolder": "", "type": "output"}]}, "result": (file_path, preview_tensor)}
+
+
+# =====================================================================
+# Node 14: Trellis2 OBJ Export
 # =====================================================================
 
 class Trellis2OBJExport:
@@ -911,12 +974,14 @@ NODE_CLASS_MAPPINGS: Dict[str, object] = {
     "Trellis2MeshPostProcess": Trellis2MeshPostProcess,
     "Trellis2GLBExport": Trellis2GLBExport,
     "Trellis2OBJExport": Trellis2OBJExport,
+    "Trellis2Preview3D": Trellis2Preview3D,
     "Trellis2NativeProduction": Trellis2NativeProduction,
     "Trellis2NativeProductionV2": Trellis2NativeProduction,
     "Trellis2IlintarQ4Native": Trellis2IlintarQ4Native,
     # Aliases
     "Trellis2GGUFLoader": Trellis2ModelOptimizer,
     "Trellis2TextureEnhancer": Trellis2TextureProjector,
+    "Trellis2View3D": Trellis2Preview3D,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS: Dict[str, str] = {
@@ -935,6 +1000,8 @@ NODE_DISPLAY_NAME_MAPPINGS: Dict[str, str] = {
     "Trellis2MeshPostProcess": "Trellis-2 Mesh Post-Process",
     "Trellis2GLBExport": "Trellis-2 GLB Export",
     "Trellis2OBJExport": "Trellis-2 OBJ Export",
+    "Trellis2Preview3D": "Trellis-2 View 3D / Preview 3D",
+    "Trellis2View3D": "Trellis-2 View 3D (Interactive Viewport)",
     "Trellis2NativeProduction": "Trellis-2 Native Production (O-Voxel + PBR)",
     "Trellis2NativeProductionV2": "Trellis-2 Native Production V2 (Aero-Ex)",
     "Trellis2IlintarQ4Native": "Trellis-2 Native Q4 (ilintar GGUF)",

@@ -1,26 +1,34 @@
 {
-  "last_node_id": 10,
-  "last_link_id": 15,
+  "last_node_id": 12,
+  "last_link_id": 16,
   "nodes": [
     {
       "id": 1,
       "type": "Trellis2ModelOptimizer",
-      "pos": [50, 150],
-      "size": [350, 240],
-      "properties": {},
+      "pos": [40, 80],
+      "size": [340, 240],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "properties": {"Node name for S&R": "Trellis2ModelOptimizer"},
       "widgets_values": ["full", "fast", "auto", "auto", "auto", "auto", true, true],
+      "inputs": [],
       "outputs": [
-        {"name": "bundle", "type": "TRELLIS2_BUNDLE", "links": [1, 3, 5], "slot_index": 0},
+        {"name": "bundle", "type": "TRELLIS2_BUNDLE", "links": [1, 4, 6], "slot_index": 0},
         {"name": "summary", "type": "STRING", "links": null, "slot_index": 1}
       ]
     },
     {
       "id": 2,
       "type": "LoadImage",
-      "pos": [50, 450],
-      "size": [320, 320],
-      "properties": {},
+      "pos": [40, 390],
+      "size": [340, 314],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "properties": {"Node name for S&R": "LoadImage"},
       "widgets_values": ["example.png", "image"],
+      "inputs": [],
       "outputs": [
         {"name": "IMAGE", "type": "IMAGE", "links": [2, 10], "slot_index": 0},
         {"name": "MASK", "type": "MASK", "links": null, "slot_index": 1}
@@ -29,43 +37,52 @@
     {
       "id": 3,
       "type": "Trellis2ImagePreprocessor",
-      "pos": [430, 450],
-      "size": [320, 180],
-      "properties": {},
+      "pos": [420, 390],
+      "size": [320, 200],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "properties": {"Node name for S&R": "Trellis2ImagePreprocessor"},
       "widgets_values": ["auto_threshold", 0.95, 0.10],
       "inputs": [
         {"name": "image", "type": "IMAGE", "link": 2}
       ],
       "outputs": [
-        {"name": "processed_image", "type": "IMAGE", "links": [4], "slot_index": 0},
+        {"name": "processed_image", "type": "IMAGE", "links": [3], "slot_index": 0},
         {"name": "mask", "type": "MASK", "links": [11], "slot_index": 1}
       ]
     },
     {
       "id": 4,
       "type": "Trellis2ImageEncoder",
-      "pos": [800, 350],
-      "size": [300, 130],
-      "properties": {},
+      "pos": [420, 80],
+      "size": [320, 160],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "properties": {"Node name for S&R": "Trellis2ImageEncoder"},
       "widgets_values": ["auto"],
       "inputs": [
-        {"name": "image", "type": "IMAGE", "link": 4},
+        {"name": "image", "type": "IMAGE", "link": 3},
         {"name": "bundle", "type": "TRELLIS2_BUNDLE", "link": 1}
       ],
       "outputs": [
-        {"name": "image_features", "type": "TRELLIS2_IMG_FEAT", "links": [6, 7], "slot_index": 0}
+        {"name": "image_features", "type": "TRELLIS2_IMG_FEAT", "links": [5, 7], "slot_index": 0}
       ]
     },
     {
       "id": 5,
       "type": "Trellis2ShapeGeneration",
-      "pos": [1150, 200],
-      "size": [340, 240],
-      "properties": {},
+      "pos": [780, 80],
+      "size": [360, 260],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "properties": {"Node name for S&R": "Trellis2ShapeGeneration"},
       "widgets_values": [12, 7.5, 42, true, false],
       "inputs": [
-        {"name": "bundle", "type": "TRELLIS2_BUNDLE", "link": 3},
-        {"name": "image_features", "type": "TRELLIS2_IMG_FEAT", "link": 6},
+        {"name": "bundle", "type": "TRELLIS2_BUNDLE", "link": 4},
+        {"name": "image_features", "type": "TRELLIS2_IMG_FEAT", "link": 5},
         {"name": "sparse_structure", "type": "TRELLIS2_SPARSE", "link": null}
       ],
       "outputs": [
@@ -76,12 +93,15 @@
     {
       "id": 6,
       "type": "Trellis2TextureGeneration",
-      "pos": [1550, 200],
-      "size": [320, 220],
-      "properties": {},
+      "pos": [1180, 80],
+      "size": [340, 240],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "properties": {"Node name for S&R": "Trellis2TextureGeneration"},
       "widgets_values": [12, 1.0, 42, false],
       "inputs": [
-        {"name": "bundle", "type": "TRELLIS2_BUNDLE", "link": 5},
+        {"name": "bundle", "type": "TRELLIS2_BUNDLE", "link": 6},
         {"name": "image_features", "type": "TRELLIS2_IMG_FEAT", "link": 7},
         {"name": "shape_latents", "type": "TRELLIS2_SHAPE_LAT", "link": 8},
         {"name": "mesh", "type": "TRELLIS2_MESH", "link": 9}
@@ -93,9 +113,12 @@
     {
       "id": 7,
       "type": "Trellis2TextureProjector",
-      "pos": [1920, 200],
-      "size": [360, 320],
-      "properties": {},
+      "pos": [1560, 80],
+      "size": [380, 340],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "properties": {"Node name for S&R": "Trellis2TextureProjector"},
       "widgets_values": [1024, 0.85, 0.35, true, 1.0, 0.50, 0.00, true, 6],
       "inputs": [
         {"name": "mesh", "type": "TRELLIS2_MESH", "link": 12},
@@ -103,18 +126,21 @@
         {"name": "mask", "type": "MASK", "link": 11}
       ],
       "outputs": [
-        {"name": "enhanced_mesh", "type": "TRELLIS2_MESH", "links": [13, 14], "slot_index": 0},
-        {"name": "albedo_texture", "type": "IMAGE", "links": null, "slot_index": 1},
-        {"name": "normal_texture", "type": "IMAGE", "links": null, "slot_index": 2},
+        {"name": "enhanced_mesh", "type": "TRELLIS2_MESH", "links": [13, 15], "slot_index": 0},
+        {"name": "albedo_texture", "type": "IMAGE", "links": [14], "slot_index": 1},
+        {"name": "normal_texture", "type": "IMAGE", "links": [16], "slot_index": 2},
         {"name": "metallic_roughness_texture", "type": "IMAGE", "links": null, "slot_index": 3}
       ]
     },
     {
       "id": 8,
       "type": "Trellis2GLBExport",
-      "pos": [2350, 150],
-      "size": [300, 180],
-      "properties": {},
+      "pos": [1980, 80],
+      "size": [320, 200],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "properties": {"Node name for S&R": "Trellis2GLBExport"},
       "widgets_values": ["trellis2_model", ""],
       "inputs": [
         {"name": "mesh", "type": "TRELLIS2_MESH", "link": 13}
@@ -126,27 +152,61 @@
     },
     {
       "id": 9,
-      "type": "Trellis2OBJExport",
-      "pos": [2350, 380],
-      "size": [300, 180],
-      "properties": {},
-      "widgets_values": ["trellis2_model", "", true],
+      "type": "Trellis2Preview3D",
+      "pos": [2340, 80],
+      "size": [440, 520],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "properties": {"Node name for S&R": "Trellis2Preview3D"},
+      "widgets_values": ["trellis2_preview"],
       "inputs": [
-        {"name": "mesh", "type": "TRELLIS2_MESH", "link": 14}
+        {"name": "mesh", "type": "TRELLIS2_MESH", "link": 15},
+        {"name": "model_file", "type": "STRING", "link": null}
       ],
       "outputs": [
         {"name": "file_path", "type": "STRING", "links": null, "slot_index": 0},
         {"name": "preview", "type": "IMAGE", "links": null, "slot_index": 1}
       ]
+    },
+    {
+      "id": 10,
+      "type": "PreviewImage",
+      "pos": [1560, 480],
+      "size": [260, 260],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "properties": {"Node name for S&R": "PreviewImage"},
+      "widgets_values": [],
+      "inputs": [
+        {"name": "images", "type": "IMAGE", "link": 14}
+      ],
+      "outputs": []
+    },
+    {
+      "id": 11,
+      "type": "PreviewImage",
+      "pos": [1840, 480],
+      "size": [260, 260],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "properties": {"Node name for S&R": "PreviewImage"},
+      "widgets_values": [],
+      "inputs": [
+        {"name": "images", "type": "IMAGE", "link": 16}
+      ],
+      "outputs": []
     }
   ],
   "links": [
     [1, 1, 0, 4, 1, "TRELLIS2_BUNDLE"],
     [2, 2, 0, 3, 0, "IMAGE"],
-    [3, 1, 0, 5, 0, "TRELLIS2_BUNDLE"],
-    [4, 3, 0, 4, 0, "IMAGE"],
-    [5, 1, 0, 6, 0, "TRELLIS2_BUNDLE"],
-    [6, 4, 0, 5, 1, "TRELLIS2_IMG_FEAT"],
+    [3, 3, 0, 4, 0, "IMAGE"],
+    [4, 1, 0, 5, 0, "TRELLIS2_BUNDLE"],
+    [5, 4, 0, 5, 1, "TRELLIS2_IMG_FEAT"],
+    [6, 1, 0, 6, 0, "TRELLIS2_BUNDLE"],
     [7, 4, 0, 6, 1, "TRELLIS2_IMG_FEAT"],
     [8, 5, 0, 6, 2, "TRELLIS2_SHAPE_LAT"],
     [9, 5, 1, 6, 3, "TRELLIS2_MESH"],
@@ -154,6 +214,15 @@
     [11, 3, 1, 7, 2, "MASK"],
     [12, 6, 0, 7, 0, "TRELLIS2_MESH"],
     [13, 7, 0, 8, 0, "TRELLIS2_MESH"],
-    [14, 7, 0, 9, 0, "TRELLIS2_MESH"]
-  ]
+    [14, 7, 1, 10, 0, "IMAGE"],
+    [15, 7, 0, 9, 0, "TRELLIS2_MESH"],
+    [16, 7, 2, 11, 0, "IMAGE"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "description": "Modular Trellis2-GGUF Pipeline with dedicated Shape, Texture, Photo-Matching Texture Projector, and View3D Preview.",
+    "version": "2.0"
+  },
+  "version": 0.4
 }

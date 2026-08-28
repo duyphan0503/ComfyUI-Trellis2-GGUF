@@ -131,6 +131,9 @@ class SelfAttention(nn.Module):
 
     def forward(self, x: torch.Tensor, coords: Optional[torch.Tensor] = None) -> torch.Tensor:
         B, N, C = x.shape
+        if hasattr(self.to_qkv, "weight") and self.to_qkv.weight is not None:
+            x = x.to(self.to_qkv.weight.dtype)
+
         qkv = self.to_qkv(x)  # [B, N, 3*C]
         qkv = rearrange(qkv, "b n (three h d) -> three b h n d",
                          three=3, h=self.num_heads)
@@ -141,8 +144,11 @@ class SelfAttention(nn.Module):
         if coords is not None:
             q, k = _apply_sparse_rope(q, k, coords)
 
-        # Keep BF16 so PyTorch can use memory-efficient SDPA on low VRAM,
-        # matching the reference transformer's mixed-precision torso.
+        # Force query, key, and value to have matching dtype for SDPA
+        target_dtype = q.dtype
+        k = k.to(target_dtype)
+        v = v.to(target_dtype)
+
         x = F.scaled_dot_product_attention(q, k, v)
         x = rearrange(x, "b h n d -> b n (h d)")
         return self.to_out(x)
@@ -178,6 +184,11 @@ class CrossAttention(nn.Module):
     def forward(self, x: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
         B, N, C = x.shape
 
+        if hasattr(self.to_q, "weight") and self.to_q.weight is not None:
+            x = x.to(self.to_q.weight.dtype)
+        if hasattr(self.to_kv, "weight") and self.to_kv.weight is not None:
+            context = context.to(self.to_kv.weight.dtype)
+
         q = rearrange(self.to_q(x), "b n (h d) -> b h n d", h=self.num_heads)
         kv = self.to_kv(context)
         kv = rearrange(kv, "b m (two h d) -> two b h m d",
@@ -186,6 +197,11 @@ class CrossAttention(nn.Module):
 
         q = self.q_rms_norm(q)
         k = self.k_rms_norm(k)
+
+        # Force query, key, and value to have matching dtype for SDPA
+        target_dtype = q.dtype
+        k = k.to(target_dtype)
+        v = v.to(target_dtype)
 
         x = F.scaled_dot_product_attention(q, k, v)
         x = rearrange(x, "b h n d -> b n (h d)")
@@ -257,28 +273,32 @@ class DiTBlock(nn.Module):
             context: [B, M, context_dim] cross-attention context
         """
         # Add per-block bias to shared modulation
-        mod = c + self.modulation.unsqueeze(0)  # [B, 6*D]
+        mod = c + self.modulation.unsqueeze(0).to(c.dtype)  # [B, 6*D]
 
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = \
             mod.chunk(6, dim=-1)  # each [B, D]
 
         # 1. Self-attention: norm1 → modulate → attn → gate → residual
         h = self.norm1(x)
-        h = h * (1 + scale_msa.unsqueeze(1)) + shift_msa.unsqueeze(1)
+        h = h * (1 + scale_msa.unsqueeze(1).to(h.dtype)) + shift_msa.unsqueeze(1).to(h.dtype)
         h = self.self_attn(h, coords=coords)
-        h = h * gate_msa.unsqueeze(1)
+        h = h * gate_msa.unsqueeze(1).to(h.dtype)
         x = x + h
 
         # 2. Cross-attention: norm2 → cross_attn → residual
-        h = self.norm2(x)
+        if self.norm2.weight is not None:
+            norm2_in = x.to(self.norm2.weight.dtype)
+            h = self.norm2(norm2_in).to(x.dtype)
+        else:
+            h = self.norm2(x)
         h = self.cross_attn(h, context)
         x = x + h
 
         # 3. MLP: norm3 → modulate → mlp → gate → residual
         h = self.norm3(x)
-        h = h * (1 + scale_mlp.unsqueeze(1)) + shift_mlp.unsqueeze(1)
+        h = h * (1 + scale_mlp.unsqueeze(1).to(h.dtype)) + shift_mlp.unsqueeze(1).to(h.dtype)
         h = self.mlp["mlp"](h)
-        h = h * gate_mlp.unsqueeze(1)
+        h = h * gate_mlp.unsqueeze(1).to(h.dtype)
         x = x + h
 
         return x
@@ -314,6 +334,7 @@ class Trellis2DiT(nn.Module):
         mlp_hidden: int = 8192,
         context_dim: int = 1024,
         time_embed_dim: int = 256,
+        compute_dtype: torch.dtype = torch.bfloat16,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -321,7 +342,7 @@ class Trellis2DiT(nn.Module):
         self.model_channels = model_channels
         self.num_heads = num_heads
         self.num_layers = num_layers
-        self.compute_dtype = torch.bfloat16
+        self.compute_dtype = compute_dtype
 
         # Input projection: img_in
         self.img_in = nn.Linear(in_channels, model_channels)
@@ -369,26 +390,29 @@ class Trellis2DiT(nn.Module):
         """
         B = x.shape[0]
         input_dtype = x.dtype
+        compute_dtype = self.compute_dtype
 
         # Input projection
-        h = self.img_in(x).to(self.compute_dtype)  # [B, N, model_channels]
+        img_in_dtype = self.img_in.weight.dtype if hasattr(self.img_in, "weight") and self.img_in.weight is not None else compute_dtype
+        h = self.img_in(x.to(img_in_dtype)).to(compute_dtype)  # [B, N, model_channels]
 
         # Timestep embedding
-        t_emb = timestep_embedding(t, dim=256)  # [B, 256]
-        t_cond = self.time_in["mlp"](t_emb)     # [B, model_channels]
+        t_mlp0 = self.time_in["mlp"][0]
+        time_in_dtype = t_mlp0.weight.dtype if hasattr(t_mlp0, "weight") and t_mlp0.weight is not None else compute_dtype
+        t_emb = timestep_embedding(t, dim=256).to(device=h.device, dtype=time_in_dtype)  # [B, 256]
+        t_cond = self.time_in["mlp"](t_emb).to(compute_dtype)     # [B, model_channels]
 
         # Shared modulation: SiLU → guidance_in (matching original TRELLIS)
-        # Original: adaLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(...))
-        # In GGUF with share_mod=True: guidance_in IS the shared modulation
-        modulation = self.guidance_in(F.silu(t_cond)).to(self.compute_dtype)
+        guidance_dtype = self.guidance_in.weight.dtype if hasattr(self.guidance_in, "weight") and self.guidance_in.weight is not None else compute_dtype
+        modulation = self.guidance_in(F.silu(t_cond).to(guidance_dtype)).to(compute_dtype)
 
         # Default context if None
         if context is None:
             context = torch.zeros(
-                B, 1, 1024, device=h.device, dtype=h.dtype
+                B, 1, 1024, device=h.device, dtype=compute_dtype
             )
         else:
-            context = context.to(self.compute_dtype)
+            context = context.to(device=h.device, dtype=compute_dtype)
 
         # Transformer blocks — each adds its own per-block modulation bias
         for block in self.blocks:
@@ -397,9 +421,10 @@ class Trellis2DiT(nn.Module):
         # The reference model applies a parameter-free LayerNorm immediately
         # before the output projection. Omitting it changes the learned vector
         # field and lets residual activation scale accumulate across 30 blocks.
-        h = h.to(input_dtype)
         h = F.layer_norm(h, h.shape[-1:])
-        return self.final_layer(h)
+        final_dtype = self.final_layer.weight.dtype if hasattr(self.final_layer, "weight") and self.final_layer.weight is not None else compute_dtype
+        out = self.final_layer(h.to(final_dtype))
+        return out.to(input_dtype)
 
     def __del__(self):
         logger.info("Trellis2DiT model destroyed and VRAM released!")

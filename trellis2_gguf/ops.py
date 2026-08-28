@@ -65,15 +65,13 @@ class GGUFLinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         weight = self._get_weight().to(x.device)
-        # Ensure dtypes match
-        orig_dtype = x.dtype
         x = x.to(weight.dtype)
         if self.bias is not None:
             bias = self.bias.to(device=x.device, dtype=weight.dtype)
             result = F.linear(x, weight, bias)
         else:
             result = F.linear(x, weight)
-        return result.to(orig_dtype)
+        return result
 
     def extra_repr(self) -> str:
         quant = "none"

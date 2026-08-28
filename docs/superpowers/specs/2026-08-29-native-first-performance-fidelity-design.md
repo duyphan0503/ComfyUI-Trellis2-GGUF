@@ -1,7 +1,7 @@
 # Native-First Performance and Fidelity Design
 
 Date: 2026-08-29
-Status: Approved direction; pending written-spec review
+Status: Approved by user on 2026-08-29
 Target hardware: NVIDIA RTX 3050 Laptop GPU, 4 GB VRAM
 
 ## 1. Purpose
@@ -267,4 +267,3 @@ side-by-side previews and never collapse quality into one opaque score.
 
 Each phase ships only after its targeted tests pass and the relevant benchmark
 report demonstrates the intended improvement.
-

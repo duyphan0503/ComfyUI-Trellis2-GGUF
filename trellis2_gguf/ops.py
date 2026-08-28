@@ -31,7 +31,7 @@ class GGUFLinear(nn.Module):
         in_features: int,
         out_features: int,
         bias: bool = True,
-        compute_dtype: torch.dtype = torch.float16,
+        compute_dtype: torch.dtype = torch.bfloat16,
     ):
         super().__init__()
         self.in_features = in_features
@@ -96,7 +96,7 @@ class GGUFConv3d(nn.Module):
         stride: int | Tuple[int, ...] = 1,
         padding: int | Tuple[int, ...] = 0,
         bias: bool = True,
-        compute_dtype: torch.dtype = torch.float16,
+        compute_dtype: torch.dtype = torch.bfloat16,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -141,7 +141,7 @@ def patch_model_with_gguf_weights(
     model: nn.Module,
     gguf_state_dict: Dict[str, LazyGGUFTensor | torch.Tensor],
     device: str | torch.device = "cpu",
-    compute_dtype: torch.dtype = torch.float16,
+    compute_dtype: torch.dtype = torch.bfloat16,
 ) -> nn.Module:
     """Replace standard Linear/Conv3d layers with GGUF-backed versions.
 

@@ -379,7 +379,7 @@ class Trellis2ModelManager:
         for label, remote_path in shared_assets.items():
             resolved_shared_assets[label] = self.ensure_asset(remote_path, download_missing=download_missing)
 
-        notes = [profile["note"]]
+        notes = [profile["note"], "Runtime: gguf_compat (coordinate-preserving sparse lattice; not native TRELLIS.2 SC-VAE fidelity)."]
         if profile["backend"] == "gguf":
             notes.append(f"GGUF quantization selected: {profile['quantization']}")
         else:
@@ -401,6 +401,11 @@ class Trellis2ModelManager:
                 "stage": stage_key,
                 "quality_profile": profile,
                 "selected_assets": list(resolved_assets.keys()) + list(resolved_shared_assets.keys()),
+                "runtime": "gguf_compat",
+                # Official 512 training profile uses max_tokens=8192. Stage 1
+                # never prunes coordinates; this is only a fail-fast VRAM gate.
+                "max_sparse_tokens": 8192,
+                "sparse_resolution": 32,
             },
         )
 

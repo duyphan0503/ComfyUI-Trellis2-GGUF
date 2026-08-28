@@ -49,6 +49,7 @@ class FlowEulerGuidanceIntervalSampler:
         rescale_t: float = 5.0,
         seed: Optional[int] = None,
         progress_callback: Optional[Callable[[int, int], None]] = None,
+        allow_numerical_recovery: bool = False,
     ) -> torch.Tensor:
         """Run the sampling loop.
 
@@ -66,7 +67,7 @@ class FlowEulerGuidanceIntervalSampler:
                 velocity's standard deviation (0 = no rescale, 1 = full).
             guidance_interval: ``(t_min, t_max)`` — guidance is only
                 applied when the current ``t`` is in this range.
-            rescale_t: The model's internal time is ``t * rescale_t``.
+            rescale_t: Warp factor ``r*t / (1 + (r-1)*t)`` for the flow schedule.
             seed: Optional random seed for reproducibility.
             progress_callback: ``(step, total)`` called after each step.
 
@@ -82,18 +83,37 @@ class FlowEulerGuidanceIntervalSampler:
         dtype = noise.dtype
         B = noise.shape[0]
 
-        # Timestep schedule: t from 1.0 → sigma_min in *steps* uniform steps
-        t_schedule = torch.linspace(1.0, self.sigma_min, steps + 1, device=device)
+        # Exact TRELLIS.2 schedule: warp a linear 1→0 schedule with rescale_t.
+        # sigma_min belongs to the velocity/x0 conversion, not the endpoint.
+        t_schedule = torch.linspace(1.0, 0.0, steps + 1, device=device)
+        t_schedule = rescale_t * t_schedule / (1.0 + (rescale_t - 1.0) * t_schedule)
 
         x_t = noise.clone()
         use_guidance = uncondition is not None and guidance_strength > 1.0
+        self.last_numerical_recovery = False
+
+        def stabilize_velocity(value: torch.Tensor, label: str, step: int) -> torch.Tensor:
+            invalid = ~torch.isfinite(value)
+            if invalid.any():
+                invalid_count = int(invalid.sum().item())
+                if not allow_numerical_recovery:
+                    raise FloatingPointError(
+                        f"Step {step}/{steps}: {label} contains {invalid_count} NaN/Inf values. "
+                        "Production inference stopped because numerical fidelity was lost."
+                    )
+                self.last_numerical_recovery = True
+                logger.warning(
+                    "Step %d/%d: %s has %d NaN/Inf values; stabilizing model output",
+                    step, steps, label, invalid_count,
+                )
+                value = torch.nan_to_num(value, nan=0.0, posinf=100.0, neginf=-100.0)
+            return value
 
         for i in range(steps):
             t_cur = t_schedule[i]
             t_next = t_schedule[i + 1]
-            dt = t_next - t_cur  # negative (going from 1 → 0)
-
-            t_model = (t_cur * rescale_t).expand(B).to(device=device, dtype=dtype)
+            # The denoiser was trained with timestep indices in [0, 1000].
+            t_model = (1000.0 * t_cur).expand(B).to(device=device, dtype=torch.float32)
 
             # Check if we should apply guidance at this timestep
             in_guidance_interval = (
@@ -106,34 +126,42 @@ class FlowEulerGuidanceIntervalSampler:
                 v_cond = model_fn(x_t, t_model, condition)
                 # Unconditional velocity
                 v_uncond = model_fn(x_t, t_model, uncondition)
-                # CFG combination
-                v = v_uncond + guidance_strength * (v_cond - v_uncond)
+                v_cond = stabilize_velocity(v_cond, "conditional velocity", i + 1)
+                v_uncond = stabilize_velocity(v_uncond, "unconditional velocity", i + 1)
+                # CFG combination used by the reference implementation.
+                v = guidance_strength * v_cond + (1.0 - guidance_strength) * v_uncond
 
-                # Guidance rescale (from Imagen / Common Diffusion Noise Schedules)
+                # Reference CFG rescale operates on predicted x0 per sample,
+                # not on one global velocity standard deviation.
                 if guidance_rescale > 0:
-                    std_cond = v_cond.std()
-                    std_guided = v.std()
-                    if std_guided > 0:
-                        rescale_factor = std_cond / std_guided
-                        v = (
-                            v * rescale_factor * guidance_rescale
-                            + v * (1.0 - guidance_rescale)
-                        )
+                    sigma_t = self.sigma_min + (1.0 - self.sigma_min) * t_cur
+                    x0_cond = (1.0 - self.sigma_min) * x_t - sigma_t * v_cond
+                    x0_cfg = (1.0 - self.sigma_min) * x_t - sigma_t * v
+                    reduce_dims = tuple(range(1, x_t.ndim))
+                    std_cond = x0_cond.std(dim=reduce_dims, keepdim=True)
+                    std_cfg = x0_cfg.std(dim=reduce_dims, keepdim=True)
+                    x0_rescaled = x0_cfg * (std_cond / std_cfg)
+                    x0 = guidance_rescale * x0_rescaled + (1.0 - guidance_rescale) * x0_cfg
+                    v = ((1.0 - self.sigma_min) * x_t - x0) / sigma_t
             else:
                 # No guidance — just conditional
                 v = model_fn(x_t, t_model, condition)
+                v = stabilize_velocity(v, "velocity", i + 1)
 
-            # Euler step: x_{t-dt} = x_t + dt * v
-            # (dt is negative because we go from t=1 to t=0)
-            x_t = x_t + dt * v
+            # Reference Euler update.
+            x_t = x_t - (t_cur - t_next) * v
 
             # NaN/Inf guard: bf16 overflow in DiT can produce inf/nan velocity
             if not torch.isfinite(x_t).all():
                 nan_count = (~torch.isfinite(x_t)).sum().item()
-                logger.warning(
-                    "Step %d/%d: x_t has %d NaN/Inf values — applying nan_to_num stabilization",
-                    i + 1, steps, nan_count,
-                )
+                if not allow_numerical_recovery:
+                    raise FloatingPointError(
+                        f"Step {i + 1}/{steps}: sample contains {nan_count} NaN/Inf values. "
+                        "Production inference stopped because numerical fidelity was lost."
+                    )
+                self.last_numerical_recovery = True
+                logger.warning("Step %d/%d: recovering %d NaN/Inf sample values in debug mode",
+                               i + 1, steps, nan_count)
                 x_t = torch.nan_to_num(x_t, nan=0.0, posinf=3.0, neginf=-3.0)
 
             if progress_callback is not None:

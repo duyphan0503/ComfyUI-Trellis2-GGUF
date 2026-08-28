@@ -33,9 +33,10 @@ from ..slat import (
     SparseStructureDecoder, ShapeDecoder, TextureDecoder, ShapeEncoder,
     load_decoder_weights,
 )
+from ..representations import SparseLatent, occupancy_to_sparse
 from ..mesh_utils import (
-    Trellis2Mesh, extract_mesh_from_voxels, extract_mesh_from_shape_tokens,
-    post_process_mesh, export_glb, export_obj,
+    Trellis2Mesh, extract_mesh_from_voxels, extract_mesh_from_shape_tokens, extract_mesh_from_sparse_latent,
+    post_process_mesh, export_glb, export_obj, bake_material_maps,
 )
 
 logger = logging.getLogger("Trellis2.Pipeline")
@@ -70,21 +71,66 @@ class Trellis2Pipeline:
         self,
         bundle: Dict[str, Any],
         pipeline_config: Optional[Dict[str, Any]] = None,
+        debug_fallback: bool = False,
+        runtime_mode: str = "gguf_compat",
     ):
         self.bundle = bundle
         self.config = pipeline_config or {}
         self.vram = VRAMManager(headroom_mb=400)
         self.sampler = FlowEulerGuidanceIntervalSampler(sigma_min=1e-5)
+        self.debug_fallback = debug_fallback
+        if runtime_mode not in {"gguf_compat", "native"}:
+            raise ValueError("runtime_mode must be 'gguf_compat' or 'native'")
+        self.runtime_mode = runtime_mode
+        self.stage_fallbacks: List[str] = []
 
         # Load normalization stats from config
         self._shape_norm = self.config.get("args", {}).get("shape_slat_normalization", {})
         self._tex_norm = self.config.get("args", {}).get("tex_slat_normalization", {})
+
+    def summary(self) -> str:
+        """Auditable execution summary; never hides debug fallback usage."""
+        fallback = ", ".join(self.stage_fallbacks) if self.stage_fallbacks else "none"
+        mode = (
+            "debug-fallback" if self.debug_fallback
+            else "compat-diagnostic" if self.runtime_mode == "gguf_compat"
+            else "production"
+        )
+        return (f"Trellis2 pipeline mode={mode}; "
+                f"runtime={self.runtime_mode}; fallbacks={fallback}")
+
+    def _fallback_or_raise(self, stage: str, reason: str) -> None:
+        if not self.debug_fallback:
+            raise RuntimeError(f"{stage}: {reason}. Production mode refuses synthetic/fallback output; set debug_fallback=True only for diagnosis.")
+        self.stage_fallbacks.append(stage)
+        logger.warning("%s debug fallback enabled: %s", stage, reason)
+
+    def _require_native_slat_runtime(self) -> None:
+        """Fail closed until the SparseConv/O-Voxel decoder adapter is present.
+
+        The shipped dense Conv3D compatibility classes cannot execute a
+        TRELLIS.2 SC-VAE checkpoint faithfully.  Running them would silently
+        corrupt arbitrary topology, so production must never attempt it.
+        """
+        try:
+            import torchsparse  # noqa: F401
+            import o_voxel  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError(
+                "Native TRELLIS.2 sparse runtime is required (torchsparse and o_voxel). "
+                "The previous dense decoder path has been disabled because it discarded sparse topology."
+            ) from exc
+        raise RuntimeError(
+            "Native TRELLIS.2 SparseConv decoder adapter is not bundled with this GGUF package. "
+            "Production is intentionally fail-closed rather than decoding SparseLatent as a dense tensor."
+        )
 
     @classmethod
     def from_bundle(
         cls,
         bundle: Dict[str, Any],
         config_path: Optional[str | Path] = None,
+        debug_fallback: bool = False,
     ) -> "Trellis2Pipeline":
         """Create pipeline from a Trellis2ModelBundle dict.
 
@@ -102,7 +148,7 @@ class Trellis2Pipeline:
                 with open(cfg_path) as f:
                     config = json.load(f)
 
-        return cls(bundle, config)
+        return cls(bundle, config, debug_fallback=debug_fallback)
 
     def _get_sampler_params(self, stage: str) -> Dict[str, Any]:
         """Get sampler parameters from config, falling back to defaults."""
@@ -124,6 +170,51 @@ class Trellis2Pipeline:
 
         return defaults
 
+    def _sample_sparse_compat(
+        self, stage: str, model_path: str, image_features: torch.Tensor,
+        topology: SparseLatent, seed: Optional[int], params: Dict[str, Any],
+        progress_callback: Optional[Callable], concat_cond: Optional[SparseLatent] = None,
+    ) -> SparseLatent:
+        """Run a coordinate-aware GGUF DiT over the actual sparse lattice."""
+        if topology.batch_size != 1 or image_features.shape[0] != 1:
+            raise RuntimeError("gguf_compat currently supports batch size 1 to avoid padding fake sparse tokens")
+        max_tokens = int(self.bundle.get("metadata", {}).get("max_sparse_tokens", 8192))
+        count = len(topology.coords)
+        if count > max_tokens:
+            raise RuntimeError(
+                f"{stage}: {count} active sparse tokens exceeds configured low-VRAM limit {max_tokens}. "
+                "No coordinates were dropped; production fidelity requires preserving the complete Stage-1 topology."
+            )
+        device = self.vram.choose_device(800 * 1024 * 1024)
+        model_type = "shape" if stage == "stage2" else "texture"
+        model = create_model_from_gguf(model_path, model_type=model_type, device=device)
+        model.eval()
+        if seed is not None:
+            torch.manual_seed(seed)
+        n_out = model.out_channels
+        noise = torch.randn(1, count, n_out, device=device)
+        coords = topology.coords[:, 1:].to(device=device, dtype=torch.long).unsqueeze(0)
+        cond = image_features.to(device)
+        uncond = torch.zeros_like(cond)
+        concat = concat_cond.feats.to(device).unsqueeze(0) if concat_cond is not None else None
+
+        def model_fn(x, t, context):
+            if concat is not None:
+                x = torch.cat((x, concat), dim=-1)
+            return model(x, t, context, coords=coords)
+
+        result = self.sampler.sample(model_fn, noise, cond, uncond, seed=seed,
+                                     progress_callback=progress_callback,
+                                     allow_numerical_recovery=self.debug_fallback, **params)
+        if self.sampler.last_numerical_recovery:
+            self.stage_fallbacks.append(f"{stage}:numerical_recovery")
+        del model_fn, model, noise, cond, uncond
+        clear_gpu_cache()
+        return SparseLatent(
+            result[0].detach(), topology.coords.to(result.device),
+            topology.resolution, dict(topology.metadata),
+        )
+
     # ----- Stage 1: Sparse Structure Generation ---------------------------
 
     def run_sparse_structure(
@@ -133,7 +224,7 @@ class Trellis2Pipeline:
         steps: Optional[int] = None,
         guidance_strength: Optional[float] = None,
         progress_callback: Optional[Callable] = None,
-    ) -> torch.Tensor:
+    ) -> SparseLatent:
         """Stage 1: Generate sparse 3D structure from image features.
 
         Args:
@@ -168,9 +259,11 @@ class Trellis2Pipeline:
         )
         model.eval()
 
-        # Create noise for 64³ grid: flatten to tokens
+        # Official Stage-1 flow operates on a 16³ latent lattice; the
+        # structure decoder upsamples it to the 64³ occupancy grid.
         B = image_features.shape[0]
-        n_tokens = 64 * 64 * 64 // (8 * 8 * 8)  # compressed tokens
+        latent_resolution = 16
+        n_tokens = latent_resolution ** 3
         in_ch = model.in_channels
 
         if seed is not None:
@@ -182,8 +275,13 @@ class Trellis2Pipeline:
         uncond = torch.zeros_like(features)
 
         # Model wrapper for sampler
+        axis = torch.arange(latent_resolution, device=device, dtype=torch.long)
+        stage1_coords = torch.stack(
+            torch.meshgrid(axis, axis, axis, indexing="ij"), dim=-1
+        ).reshape(1, n_tokens, 3).expand(B, -1, -1)
+
         def model_fn(x, t, cond):
-            return model(x, t, cond)
+            return model(x, t, cond, coords=stage1_coords)
 
         # Sample
         latents = self.sampler.sample(
@@ -193,8 +291,11 @@ class Trellis2Pipeline:
             uncondition=uncond,
             seed=seed,
             progress_callback=progress_callback,
+            allow_numerical_recovery=self.debug_fallback,
             **params,
         )
+        if self.sampler.last_numerical_recovery:
+            self.stage_fallbacks.append("stage1:numerical_recovery")
 
         # Free flow model to release VRAM before loading decoder
         if 'model_fn' in locals():
@@ -231,7 +332,7 @@ class Trellis2Pipeline:
             load_decoder_weights(decoder, decoder_path, device=dec_device)
             decoder.eval()
             # Reshape latents to 3D grid
-            grid_size = int(round(n_tokens ** (1/3)))
+            grid_size = latent_resolution
             latent_grid = latents.reshape(B, grid_size, grid_size, grid_size, in_ch)
             latent_grid = latent_grid.permute(0, 4, 1, 2, 3).to(dec_device)  # [B, C, D, H, W]
             occupancy = decoder.decode_to_occupancy(latent_grid)
@@ -239,9 +340,9 @@ class Trellis2Pipeline:
             clear_gpu_cache()
         else:
             # Fallback: use raw latents as occupancy proxy
-            logger.warning("No structure decoder found, using raw latent magnitudes")
+            self._fallback_or_raise("stage1", "structure decoder is missing")
             occupancy = latents.abs().mean(dim=-1)
-            grid_size = int(round(n_tokens ** (1/3)))
+            grid_size = latent_resolution
             occupancy = occupancy.reshape(B, grid_size, grid_size, grid_size)
 
         # Cleanup
@@ -250,14 +351,49 @@ class Trellis2Pipeline:
         clear_gpu_cache()
         logger.info("Stage 1 complete. Occupancy shape: %s", occupancy.shape)
 
-        return occupancy
+        # The 512 pipeline uses a 32³ sparse structure. The SS decoder emits
+        # 128³ from a 16³ latent, then upstream thresholds logits at zero and
+        # max-pools the boolean occupancy to the requested sparse resolution.
+        target_sparse_resolution = int(
+            self.bundle.get("metadata", {}).get("sparse_resolution", 32)
+        )
+        decoded_resolution = int(occupancy.shape[-1])
+        if decoded_resolution != target_sparse_resolution:
+            if decoded_resolution % target_sparse_resolution:
+                raise RuntimeError(
+                    f"Stage 1 decoder resolution {decoded_resolution} is not divisible by "
+                    f"requested sparse resolution {target_sparse_resolution}"
+                )
+            ratio = decoded_resolution // target_sparse_resolution
+            occupancy = torch.nn.functional.max_pool3d(
+                (occupancy >= 0.5).float().unsqueeze(1),
+                kernel_size=ratio,
+                stride=ratio,
+            ).squeeze(1)
+            logger.info(
+                "Stage 1 topology downsample: %d³ -> %d³ (boolean max-pool, ratio=%d)",
+                decoded_resolution, target_sparse_resolution, ratio,
+            )
+
+        if not torch.isfinite(occupancy).all():
+            invalid = int((~torch.isfinite(occupancy)).sum().item())
+            self._fallback_or_raise("stage1", f"structure decoder returned {invalid} NaN/Inf values")
+            occupancy = torch.nan_to_num(occupancy, nan=0.0, posinf=1.0, neginf=0.0)
+        sparse = occupancy_to_sparse(occupancy, threshold=0.5)
+        logger.info(
+            "Stage 1 sparse topology: %d/%d active voxels at %d³; selection=%s; "
+            "effective_threshold=%.6f; all output coordinates will be preserved downstream",
+            len(sparse.coords), sparse.metadata["candidate_count"], sparse.resolution,
+            sparse.metadata["selection"], sparse.metadata["effective_threshold"],
+        )
+        return sparse.cpu()
 
     # ----- Stage 2: Shape Generation --------------------------------------
 
     def run_shape_generation(
         self,
         image_features: torch.Tensor,
-        sparse_structure: torch.Tensor,
+        sparse_structure: SparseLatent,
         seed: Optional[int] = None,
         steps: Optional[int] = None,
         guidance_strength: Optional[float] = None,
@@ -267,13 +403,55 @@ class Trellis2Pipeline:
 
         Args:
             image_features: [B, N, D] from DINOv3
-            sparse_structure: [B, D, H, W] occupancy grid
+            sparse_structure: Stage-1 sparse features plus [batch,x,y,z] coordinates
 
         Returns:
             (shape_latents, mesh) tuple
         """
         logger.info("=== Stage 2: Shape Generation ===")
         logger.info(vram_status())
+
+        if self.debug_fallback:
+            self._fallback_or_raise("stage2", "native SparseConv/O-Voxel decoder adapter is unavailable")
+            mesh = post_process_mesh(extract_mesh_from_voxels(
+                sparse_structure.to_occupancy()[0].detach().cpu().numpy(), threshold=0.5
+            ), do_smooth=True, do_fill_holes=True)
+            # A diagnostic-only latent preserves the exact Stage-1 coordinate count.
+            return sparse_structure.feats.new_zeros((sparse_structure.batch_size, len(sparse_structure.coords), 32)).cpu(), mesh
+
+        if not isinstance(sparse_structure, SparseLatent):
+            raise TypeError("Stage 2 requires SparseLatent from Stage 1; dense occupancy loses O-Voxel coordinates")
+        if self.runtime_mode == "gguf_compat":
+            params = self._get_sampler_params("shape")
+            if steps is not None:
+                params["steps"] = steps
+            if guidance_strength is not None:
+                params["guidance_strength"] = guidance_strength
+            model_path = self.bundle.get("assets", {}).get("shape_slat_flow_model")
+            if not model_path or not Path(model_path).exists():
+                raise FileNotFoundError("stage2: required GGUF shape flow model is missing")
+            shape_slat = self._sample_sparse_compat(
+                "stage2", model_path, image_features, sparse_structure, seed, params, progress_callback,
+            )
+            if self._shape_norm:
+                mean = torch.tensor(self._shape_norm["mean"], device=shape_slat.device, dtype=shape_slat.feats.dtype)
+                std = torch.tensor(self._shape_norm["std"], device=shape_slat.device, dtype=shape_slat.feats.dtype)
+                shape_slat = shape_slat.replace(shape_slat.feats * std + mean)
+            mesh = post_process_mesh(
+                extract_mesh_from_sparse_latent(shape_slat.coords, shape_slat.feats, shape_slat.resolution),
+                do_smooth=True, do_fill_holes=True,
+            )
+            mesh.runtime_metadata = {
+                "runtime": "gguf_compat",
+                "fidelity": "diagnostic_compatibility_decoder",
+                "topology": "sparse_coords_preserved",
+                "decoder": "sparse_lattice_compat",
+                "fallback_stages": list(self.stage_fallbacks),
+            }
+            logger.info("Stage 2 gguf_compat complete. %s", mesh.summary())
+            return shape_slat.cpu(), mesh
+
+        self._require_native_slat_runtime()
 
         params = self._get_sampler_params("shape")
         if steps is not None:
@@ -293,26 +471,15 @@ class Trellis2Pipeline:
         )
         model.eval()
 
-        # Number of active tokens = number of occupied voxels in sparse structure
+        if not isinstance(sparse_structure, SparseLatent):
+            raise TypeError("Stage 2 requires SparseLatent from Stage 1; dense occupancy loses O-Voxel coordinates")
+        # Number of active tokens = number of occupied voxels in sparse structure.
         # SparseStructureDecoder outputs occupancy logits [B, 1, D, H, W]
         # Apply sigmoid to convert logits → probabilities before thresholding
         B = image_features.shape[0]
         MAX_TOKENS = 4096  # Cap for 4GB VRAM: N*8192*bf16 must fit in ~500MB
-        if sparse_structure.ndim == 5:
-            # [B, 1, D, H, W] logits → probabilities
-            occ_probs = torch.sigmoid(sparse_structure[:, 0])  # [B, D, H, W]
-            active_mask = occ_probs > 0.5
-            n_active = int(active_mask.sum(dim=(1, 2, 3)).max().item())
-        elif sparse_structure.ndim == 4:
-            # [B, D, H, W] — may already be probabilities or logits
-            occ = sparse_structure
-            # If values are outside [0,1], assume logits → sigmoid
-            if occ.min() < 0 or occ.max() > 1:
-                occ = torch.sigmoid(occ)
-            active_mask = occ > 0.5
-            n_active = int(active_mask.sum(dim=(1, 2, 3)).max().item())
-        else:
-            n_active = sparse_structure.shape[1]
+        per_batch = torch.bincount(sparse_structure.coords[:, 0], minlength=B)
+        n_active = int(per_batch.max().item())
 
         n_active = max(n_active, 64)   # minimum tokens
         if n_active > MAX_TOKENS:
@@ -320,6 +487,7 @@ class Trellis2Pipeline:
                 "n_active=%d exceeds MAX_TOKENS=%d (VRAM limit). Capping.",
                 n_active, MAX_TOKENS,
             )
+            self._fallback_or_raise("stage2", f"sparse topology has {n_active} tokens but GGUF compatibility path only supports {MAX_TOKENS}")
             n_active = MAX_TOKENS
         logger.info("Stage 2: n_active=%d tokens", n_active)
 
@@ -398,9 +566,8 @@ class Trellis2Pipeline:
                 logger.warning("shape_latents: ALL values are NaN/Inf! shape=%s", tuple(sl_cpu.shape))
 
             if nan_count > 0:
-                logger.warning(
-                    "shape_latents contains %d NaN/Inf values (%.1f%%). Replacing with 0.",
-                    nan_count, 100.0 * nan_count / sl_cpu.numel(),
+                self._fallback_or_raise(
+                    "stage2", f"shape latents contain {nan_count} NaN/Inf values"
                 )
                 sl_cpu = torch.nan_to_num(sl_cpu, nan=0.0, posinf=3.0, neginf=-3.0)
 
@@ -416,16 +583,13 @@ class Trellis2Pipeline:
             if np.isfinite(shape_np).any():
                 mesh = extract_mesh_from_shape_tokens(shape_np)
             else:
-                logger.warning(
-                    "ShapeDecoder still produced all NaN output after latent cleaning. "
-                    "Falling back to occupancy grid mesh."
-                )
-                occ_np = sparse_structure[0].detach().cpu().float().numpy()
+                self._fallback_or_raise("stage2", "ShapeDecoder returned non-finite output")
+                occ_np = sparse_structure.to_occupancy()[0].detach().cpu().float().numpy()
                 mesh = extract_mesh_from_voxels(occ_np, threshold=0.5)
         else:
             # Fallback: use occupancy grid from Stage 1
-            occ_np = sparse_structure[0].detach().cpu().numpy()
-            mesh = extract_mesh_from_voxels(occ_np, threshold=0.5)
+            self._fallback_or_raise("stage2", "shape decoder is missing")
+            raise AssertionError("unreachable")
 
         mesh = post_process_mesh(mesh, do_smooth=True, do_fill_holes=True)
 
@@ -454,6 +618,55 @@ class Trellis2Pipeline:
         """
         logger.info("=== Stage 3: Texture Generation ===")
         logger.info(vram_status())
+
+        if self.debug_fallback:
+            self._fallback_or_raise("stage3", "native SparseConv texture decoder adapter is unavailable")
+            values = (torch.sigmoid(shape_latents.feats[:, :6]).detach().cpu().numpy()
+                      if isinstance(shape_latents, SparseLatent)
+                      else torch.sigmoid(shape_latents[0, :, :6]).detach().cpu().numpy())
+            return bake_material_maps(mesh, values)
+
+        if not isinstance(shape_latents, SparseLatent):
+            raise TypeError("Stage 3 requires coordinate-bearing SparseLatent from Stage 2")
+        if self.runtime_mode == "gguf_compat":
+            params = self._get_sampler_params("texture")
+            if steps is not None:
+                params["steps"] = steps
+            if guidance_strength is not None:
+                params["guidance_strength"] = guidance_strength
+            model_path = self.bundle.get("assets", {}).get("tex_slat_flow_model")
+            if not model_path or not Path(model_path).exists():
+                raise FileNotFoundError("stage3: required GGUF texture flow model is missing")
+            shape_cond = shape_latents
+            if self._shape_norm:
+                shape_mean = torch.tensor(
+                    self._shape_norm["mean"], device=shape_latents.device,
+                    dtype=shape_latents.feats.dtype,
+                )
+                shape_std = torch.tensor(
+                    self._shape_norm["std"], device=shape_latents.device,
+                    dtype=shape_latents.feats.dtype,
+                )
+                shape_cond = shape_latents.replace(
+                    (shape_latents.feats - shape_mean) / shape_std
+                )
+            tex_slat = self._sample_sparse_compat(
+                "stage3", model_path, image_features, shape_latents, seed, params, progress_callback,
+                concat_cond=shape_cond,
+            )
+            if self._tex_norm:
+                mean = torch.tensor(self._tex_norm["mean"], device=tex_slat.device, dtype=tex_slat.feats.dtype)
+                std = torch.tensor(self._tex_norm["std"], device=tex_slat.device, dtype=tex_slat.feats.dtype)
+                tex_slat = tex_slat.replace(tex_slat.feats * std + mean)
+            textured = bake_material_maps(mesh, torch.sigmoid(tex_slat.feats[:, :6]).cpu().numpy())
+            textured.runtime_metadata.update({
+                "runtime": "gguf_compat",
+                "texture_decoder": "sparse_lattice_material_compat",
+                "fallback_stages": list(self.stage_fallbacks),
+            })
+            return textured
+
+        self._require_native_slat_runtime()
 
         params = self._get_sampler_params("texture")
         if steps is not None:
@@ -543,6 +756,7 @@ class Trellis2Pipeline:
             clear_gpu_cache()
         else:
             # Fallback: generate simple vertex colors from latents
+            self._fallback_or_raise("stage3", "texture decoder is missing")
             tex_output = torch.sigmoid(tex_latents[..., :3])
 
         # Apply vertex colors to mesh
@@ -552,11 +766,10 @@ class Trellis2Pipeline:
             padding = np.full((mesh.num_vertices - len(colors), 3), 0.5, dtype=np.float32)
             colors = np.concatenate([colors, padding], axis=0)
 
-        textured_mesh = Trellis2Mesh(
-            vertices=mesh.vertices,
-            faces=mesh.faces,
-            vertex_normals=mesh.vertex_normals,
-            vertex_colors=colors.astype(np.float32),
+        material_values = tex_output[0].detach().cpu().float().numpy()
+        textured_mesh = bake_material_maps(
+            Trellis2Mesh(mesh.vertices, mesh.faces, mesh.vertex_normals, colors.astype(np.float32)),
+            material_values,
         )
 
         # Cleanup

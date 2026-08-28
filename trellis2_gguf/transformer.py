@@ -68,10 +68,43 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [B, num_heads, N, head_dim]
+        orig_dtype = x.dtype
         rms = x.float().pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
         x = x.float() * rms
         # Apply per-head gamma: gamma shape (num_heads, head_dim) → (1, num_heads, 1, head_dim)
-        return (x * self.gamma.unsqueeze(0).unsqueeze(2)).to(x.dtype)
+        return (x * self.gamma.unsqueeze(0).unsqueeze(2)).to(orig_dtype)
+
+
+def _apply_sparse_rope(
+    q: torch.Tensor, k: torch.Tensor, coords: torch.Tensor,
+    rope_freq: Tuple[float, float] = (1.0, 10000.0),
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Apply TRELLIS 3-D rotary embedding without discarding voxel coords.
+
+    ``q``/``k`` are [B,H,N,D] and ``coords`` is [B,N,3].  This mirrors the
+    upstream sparse rotary layout (one frequency band per x/y/z axis).  It is
+    intentionally optional so Stage 1's dense structure flow remains
+    unchanged.
+    """
+    if coords.ndim != 3 or coords.shape[:2] != (q.shape[0], q.shape[2]):
+        raise ValueError("RoPE coordinates must be [B,N,3] aligned with sparse tokens")
+    head_dim = q.shape[-1]
+    if head_dim % 2:
+        raise ValueError("RoPE requires an even attention head dimension")
+    per_axis = head_dim // 2 // 3
+    frequencies = rope_freq[0] / (rope_freq[1] ** (
+        torch.arange(per_axis, device=q.device, dtype=torch.float32) / max(per_axis, 1)
+    ))
+    phase = coords.float().unsqueeze(-1) * frequencies
+    phase = phase.reshape(q.shape[0], q.shape[2], -1)
+    if phase.shape[-1] < head_dim // 2:
+        phase = F.pad(phase, (0, head_dim // 2 - phase.shape[-1]))
+    rotation = torch.polar(torch.ones_like(phase), phase).unsqueeze(1)
+
+    def rotate(x: torch.Tensor) -> torch.Tensor:
+        xc = torch.view_as_complex(x.float().reshape(*x.shape[:-1], -1, 2))
+        return torch.view_as_real(xc * rotation).reshape_as(x).to(x.dtype)
+    return rotate(q), rotate(k)
 
 
 class SelfAttention(nn.Module):
@@ -96,7 +129,7 @@ class SelfAttention(nn.Module):
         self.q_rms_norm = RMSNorm(num_heads, self.head_dim)
         self.k_rms_norm = RMSNorm(num_heads, self.head_dim)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, coords: Optional[torch.Tensor] = None) -> torch.Tensor:
         B, N, C = x.shape
         qkv = self.to_qkv(x)  # [B, N, 3*C]
         qkv = rearrange(qkv, "b n (three h d) -> three b h n d",
@@ -105,12 +138,12 @@ class SelfAttention(nn.Module):
 
         q = self.q_rms_norm(q)
         k = self.k_rms_norm(k)
+        if coords is not None:
+            q, k = _apply_sparse_rope(q, k, coords)
 
-        # Cast to float32 for stable attention in bf16 environment
-        q_f = q.float()
-        k_f = k.float()
-        v_f = v.float()
-        x = F.scaled_dot_product_attention(q_f, k_f, v_f).to(q.dtype)
+        # Keep BF16 so PyTorch can use memory-efficient SDPA on low VRAM,
+        # matching the reference transformer's mixed-precision torso.
+        x = F.scaled_dot_product_attention(q, k, v)
         x = rearrange(x, "b h n d -> b n (h d)")
         return self.to_out(x)
 
@@ -154,11 +187,7 @@ class CrossAttention(nn.Module):
         q = self.q_rms_norm(q)
         k = self.k_rms_norm(k)
 
-        # Cast to float32 for stable cross-attention (context may have large values in bf16)
-        q_f = q.float()
-        k_f = k.float()
-        v_f = v.float()
-        x = F.scaled_dot_product_attention(q_f, k_f, v_f).to(q.dtype)
+        x = F.scaled_dot_product_attention(q, k, v)
         x = rearrange(x, "b h n d -> b n (h d)")
         return self.to_out(x)
 
@@ -219,6 +248,7 @@ class DiTBlock(nn.Module):
         x: torch.Tensor,
         c: torch.Tensor,
         context: torch.Tensor,
+        coords: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -232,12 +262,10 @@ class DiTBlock(nn.Module):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = \
             mod.chunk(6, dim=-1)  # each [B, D]
 
-        orig_dtype = x.dtype
-
         # 1. Self-attention: norm1 → modulate → attn → gate → residual
         h = self.norm1(x)
         h = h * (1 + scale_msa.unsqueeze(1)) + shift_msa.unsqueeze(1)
-        h = self.self_attn(h)
+        h = self.self_attn(h, coords=coords)
         h = h * gate_msa.unsqueeze(1)
         x = x + h
 
@@ -247,23 +275,11 @@ class DiTBlock(nn.Module):
         x = x + h
 
         # 3. MLP: norm3 → modulate → mlp → gate → residual
-        # Keep in bf16 to avoid OOM (N=30k tokens × mlp_hidden=8192 × float32 = 1GB)
-        # Instead, clamp pre-activation to prevent bf16 GELU overflow
         h = self.norm3(x)
         h = h * (1 + scale_mlp.unsqueeze(1)) + shift_mlp.unsqueeze(1)
-        # MLP[0]=Linear, MLP[1]=GELU, MLP[2]=Linear — access layers directly
-        mlp_seq = self.mlp["mlp"]
-        h = mlp_seq[0](h)                        # Linear(dim → mlp_hidden)
-        h = h.clamp(-200.0, 200.0)               # Clamp before GELU: bf16 GELU(x>200) overflows
-        h = mlp_seq[1](h)                        # GELU
-        h = mlp_seq[2](h)                        # Linear(mlp_hidden → dim)
+        h = self.mlp["mlp"](h)
         h = h * gate_mlp.unsqueeze(1)
         x = x + h
-
-        # Stabilize: replace any NaN/Inf that leaked from bf16 overflow
-        if orig_dtype != torch.float32:
-            if not torch.isfinite(x).all():
-                x = torch.nan_to_num(x, nan=0.0, posinf=65504.0, neginf=-65504.0)
 
         return x
 
@@ -305,6 +321,7 @@ class Trellis2DiT(nn.Module):
         self.model_channels = model_channels
         self.num_heads = num_heads
         self.num_layers = num_layers
+        self.compute_dtype = torch.bfloat16
 
         # Input projection: img_in
         self.img_in = nn.Linear(in_channels, model_channels)
@@ -337,6 +354,7 @@ class Trellis2DiT(nn.Module):
         x: torch.Tensor,
         t: torch.Tensor,
         context: Optional[torch.Tensor] = None,
+        coords: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Predict velocity field.
 
@@ -344,14 +362,16 @@ class Trellis2DiT(nn.Module):
             x: [B, N, in_channels] noisy latent tokens
             t: [B] timestep values (rescaled)
             context: [B, M, context_dim] image features from DINOv3
+            coords: optional [B,N,3] sparse voxel coordinates for Shape/Texture
 
         Returns:
             [B, N, out_channels] predicted velocity
         """
         B = x.shape[0]
+        input_dtype = x.dtype
 
         # Input projection
-        h = self.img_in(x)  # [B, N, model_channels]
+        h = self.img_in(x).to(self.compute_dtype)  # [B, N, model_channels]
 
         # Timestep embedding
         t_emb = timestep_embedding(t, dim=256)  # [B, 256]
@@ -360,19 +380,25 @@ class Trellis2DiT(nn.Module):
         # Shared modulation: SiLU → guidance_in (matching original TRELLIS)
         # Original: adaLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(...))
         # In GGUF with share_mod=True: guidance_in IS the shared modulation
-        modulation = self.guidance_in(F.silu(t_cond))  # [B, 6*model_channels]
+        modulation = self.guidance_in(F.silu(t_cond)).to(self.compute_dtype)
 
         # Default context if None
         if context is None:
             context = torch.zeros(
                 B, 1, 1024, device=h.device, dtype=h.dtype
             )
+        else:
+            context = context.to(self.compute_dtype)
 
         # Transformer blocks — each adds its own per-block modulation bias
         for block in self.blocks:
-            h = block(h, modulation, context)
+            h = block(h, modulation, context, coords=coords)
 
-        # Final projection
+        # The reference model applies a parameter-free LayerNorm immediately
+        # before the output projection. Omitting it changes the learned vector
+        # field and lets residual activation scale accumulate across 30 blocks.
+        h = h.to(input_dtype)
+        h = F.layer_norm(h, h.shape[-1:])
         return self.final_layer(h)
 
     def __del__(self):
@@ -428,7 +454,7 @@ def create_model_from_gguf(
     gguf_path: str | Path,
     model_type: str = "auto",
     device: str | torch.device = "cpu",
-    compute_dtype: torch.dtype = torch.float16,
+    compute_dtype: torch.dtype = torch.bfloat16,
 ) -> Trellis2DiT:
     """Load a GGUF file and create the matching DiT model.
 
@@ -502,6 +528,7 @@ def create_model_from_gguf(
         num_layers=num_layers,
         mlp_hidden=mlp_hidden,
     )
+    model.compute_dtype = compute_dtype
 
     # Verify key mapping before loading
     model_keys = set(model.state_dict().keys())

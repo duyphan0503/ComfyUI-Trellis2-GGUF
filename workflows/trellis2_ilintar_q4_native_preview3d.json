@@ -1,0 +1,64 @@
+{
+  "last_node_id": 3,
+  "last_link_id": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadImage",
+      "pos": [40, 180],
+      "size": [315, 314],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "properties": {"Node name for S&R": "LoadImage"},
+      "widgets_values": ["example.png", "image"],
+      "inputs": [],
+      "outputs": [
+        {"name": "IMAGE", "type": "IMAGE", "links": [1], "slot_index": 0},
+        {"name": "MASK", "type": "MASK", "links": null, "slot_index": 1}
+      ]
+    },
+    {
+      "id": 2,
+      "type": "Trellis2IlintarQ4Native",
+      "pos": [470, 160],
+      "size": [430, 360],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "properties": {"Node name for S&R": "Trellis2IlintarQ4Native"},
+      "widgets_values": [42, "Q4_K_M", true, 1024, 8192, "birefnet", "xatlas", "ilintar_q4"],
+      "inputs": [
+        {"name": "image", "type": "IMAGE", "link": 1}
+      ],
+      "outputs": [
+        {"name": "glb_path", "type": "STRING", "links": [2], "slot_index": 0},
+        {"name": "preview", "type": "IMAGE", "links": null, "slot_index": 1},
+        {"name": "production_summary", "type": "STRING", "links": null, "slot_index": 2}
+      ]
+    },
+    {
+      "id": 3,
+      "type": "Preview3D",
+      "pos": [970, 160],
+      "size": [420, 520],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "properties": {"Node name for S&R": "Preview3D"},
+      "widgets_values": [],
+      "inputs": [
+        {"name": "model_file", "type": "STRING", "link": 2}
+      ],
+      "outputs": []
+    }
+  ],
+  "links": [[1, 1, 0, 2, 0, "IMAGE"], [2, 2, 0, 3, 0, "STRING"]],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "description": "Q4 native Trellis workflow. GGUF files must be installed in the native trellis.cpp model directory.",
+    "model_repo": "https://huggingface.co/ilintar/trellis2-gguf/tree/main/q4"
+  },
+  "version": 0.4
+}

@@ -173,7 +173,11 @@ class EncoderInitBlock(nn.Module):
         self.conv2 = nn.Conv3d(conv2_in, conv2_out, 3, padding=1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x
+        x = self.norm1(x.movedim(1, -1)).movedim(-1, 1)
+        x = F.silu(self.conv1(x))
+        # SC-VAE encoder transition is spatial-to-channel downsampling.
+        x = _spatial_to_channel_3d(x, scale_factor=2)
+        return self.conv2(F.silu(x))
 
 
 class EncoderTransitionBlock(nn.Module):
@@ -195,7 +199,10 @@ class EncoderTransitionBlock(nn.Module):
         self.conv2 = nn.Conv3d(conv2_in, conv2_out, 3, padding=1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x
+        x = self.norm1(x.movedim(1, -1)).movedim(-1, 1)
+        x = F.silu(self.conv1(x))
+        x = _spatial_to_channel_3d(x, scale_factor=2)
+        return self.conv2(F.silu(x))
 
 
 def _pixel_shuffle_3d(x: torch.Tensor, scale_factor: int = 2) -> torch.Tensor:
@@ -209,6 +216,16 @@ def _pixel_shuffle_3d(x: torch.Tensor, scale_factor: int = 2) -> torch.Tensor:
     x = x.reshape(B, out_c, r, r, r, D, H, W)
     x = x.permute(0, 1, 5, 2, 6, 3, 7, 4)
     return x.reshape(B, out_c, D * r, H * r, W * r)
+
+
+def _spatial_to_channel_3d(x: torch.Tensor, scale_factor: int = 2) -> torch.Tensor:
+    """3-D space-to-depth used by the SC-VAE encoder transitions."""
+    B, C, D, H, W = x.shape
+    r = scale_factor
+    if D % r or H % r or W % r:
+        raise ValueError(f"Encoder topology {tuple(x.shape[-3:])} is not divisible by {r}")
+    x = x.reshape(B, C, D // r, r, H // r, r, W // r, r)
+    return x.permute(0, 1, 3, 5, 7, 2, 4, 6).reshape(B, C * r ** 3, D // r, H // r, W // r)
 
 
 # ---------------------------------------------------------------------------
@@ -410,11 +427,14 @@ class ShapeDecoder(nn.Module):
         # Cast to float32 to prevent fp16/bf16 overflow NaN on CPU
         x = x.float()
 
-        B, N, C = x.shape
-        x = self.from_latent(x)   # [B, N, 1024]
-
-        # Reshape to 3D: treat tokens as [D=N, H=1, W=1]
-        x = x.permute(0, 2, 1).unsqueeze(-1).unsqueeze(-1)  # [B, 1024, N, 1, 1]
+        if x.ndim != 5:
+            raise ValueError(
+                "ShapeDecoder requires topology-bearing [B,C,D,H,W] sparse/dense voxel data; "
+                "a flat [B,N,C] sequence has no 3-D neighbourhood and is invalid."
+            )
+        if x.shape[1] != self.from_latent.in_features:
+            raise ValueError(f"Expected {self.from_latent.in_features} latent channels, got {x.shape[1]}")
+        x = self.from_latent(x.movedim(1, -1)).movedim(-1, 1)
 
         for stage_blocks in self.blocks:
             for block in stage_blocks:
@@ -508,10 +528,14 @@ class TextureDecoder(nn.Module):
         # Cast to float32 to prevent fp16/bf16 overflow NaN on CPU
         x = x.float()
 
-        B, N, C = x.shape
-        x = self.from_latent(x)   # [B, N, 1024]
-
-        x = x.permute(0, 2, 1).unsqueeze(-1).unsqueeze(-1)  # [B, 1024, N, 1, 1]
+        if x.ndim != 5:
+            raise ValueError(
+                "TextureDecoder requires topology-bearing [B,C,D,H,W] sparse/dense voxel data; "
+                "a flat [B,N,C] sequence has no 3-D neighbourhood and is invalid."
+            )
+        if x.shape[1] != self.from_latent.in_features:
+            raise ValueError(f"Expected {self.from_latent.in_features} latent channels, got {x.shape[1]}")
+        x = self.from_latent(x.movedim(1, -1)).movedim(-1, 1)
 
         for stage_blocks in self.blocks:
             for block in stage_blocks:
@@ -605,8 +629,21 @@ class ShapeEncoder(nn.Module):
         self.to_latent = nn.Linear(1024, 64)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Encode shape to latent."""
-        return x
+        """Encode a dense 3-D six-channel field to latent features.
+
+        Native production decoding is sparse and is enforced by the pipeline.
+        This implementation is retained for reconstruction/testing of the
+        checkpoint architecture and never reshapes a token list into a fake
+        ``[N,1,1]`` volume.
+        """
+        if x.ndim != 5 or x.shape[1] != 6:
+            raise ValueError("ShapeEncoder expects a topology-bearing [B,6,D,H,W] field")
+        x = self.input_layer(x.movedim(1, -1)).movedim(-1, 1)
+        for stage in self.blocks:
+            for block in stage:
+                x = block(x)
+        x = F.layer_norm(x.movedim(1, -1), (x.shape[1],))
+        return self.to_latent(x.movedim(1, -1)).movedim(-1, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -682,8 +719,14 @@ class TextureEncoder(nn.Module):
         self.to_latent = nn.Linear(1024, 64)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Encode texture shape to latent."""
-        return x
+        if x.ndim != 5 or x.shape[1] != 6:
+            raise ValueError("TextureEncoder expects a topology-bearing [B,6,D,H,W] field")
+        x = self.input_layer(x.movedim(1, -1)).movedim(-1, 1)
+        for stage in self.blocks:
+            for block in stage:
+                x = block(x)
+        x = F.layer_norm(x.movedim(1, -1), (x.shape[1],))
+        return self.to_latent(x.movedim(1, -1)).movedim(-1, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -709,6 +752,7 @@ def load_decoder_weights(
     model: nn.Module,
     weights_path: str | Path,
     device: str | torch.device = "cpu",
+    require_full_match: bool = True,
 ) -> nn.Module:
     """Load safetensors weights into a decoder/encoder model.
 
@@ -784,6 +828,11 @@ def load_decoder_weights(
             sorted(extra_src)[:10],
         )
 
+    if require_full_match and (matched != total or extra_src):
+        raise RuntimeError(
+            f"Checkpoint/model mismatch for {weights_path.name}: {matched}/{total} model weights matched, "
+            f"extra source weights={len(extra_src)}. Production requires 100% match."
+        )
     if pct < 90:
         raise RuntimeError(
             f"Weight loading failed for {weights_path.name}: only {matched}/{total} "

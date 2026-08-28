@@ -2,16 +2,23 @@
 
 Image-to-3D generation using GGUF-quantized [Trellis2](https://huggingface.co/Aero-Ex/Trellis2-GGUF) models in ComfyUI.
 
-Generate high-quality 3D meshes from single images using quantized 1.3B-parameter DiT flow models — optimized for **low-VRAM GPUs** (4GB+).
+Generate textured 3D meshes from single images using quantized 1.3B-parameter DiT flow models — optimized for **low-VRAM GPUs** (4GB+).
+
+> Production fidelity uses the **Trellis-2 Native Production** node with the
+> checkpoints from `Aero-Ex/Trellis2-GGUF`, executed by `trellis.cpp`: native
+> sparse ConvNeXt, FlexiDualGrid/O-Voxel mesh extraction, UV unwrap and decoded
+> PBR attributes. The older modular `gguf_compat` nodes are
+> retained for stage diagnostics only; their mesh/material approximation is not
+> a production-fidelity TRELLIS.2 decoder.
 
 ## Features
 
-- 🎯 **8 modular nodes** for flexible workflow construction
-- 🗜️ **GGUF quantization** — Q4_K_M models fit in ~750MB VRAM per stage
-- 🔀 **Sequential loading** — only one model in VRAM at a time
-- 📦 **GLB export** — standard format compatible with Blender, web viewers
-- 🖼️ **DINOv3 vision encoder** — built-in image feature extraction
-- ⚡ **JIT dequantization** — weights stay compressed, expand per-layer
+- 🧩 **Modular Node Pipeline** — dedicated nodes for Model Loading, Image Preprocessing, Shape Generation, Texture Generation, Ultra-Crisp Texture Projection & PBR Baking, UV Unwrapping, Material Adjustment, and Exporters.
+- 🎨 **Ultra-Crisp Photo-Matched Textures** — `Trellis2TextureProjector` projects high-res input image details directly onto 3D surfaces with angle-weighting, depth occlusion culling, unsharp masking, and tangent-space normal relief map generation (zero Voronoi / blur artifacts).
+- 🗜️ **GGUF quantization** — Q4_K_M models fit in ~750MB VRAM per stage (runs on 4GB VRAM GPUs).
+- 🔀 **Sequential stage offloading** — only one neural model in VRAM at a time.
+- 📦 **PBR GLB & OBJ Export** — exports standard `.glb` and `.obj` + `.mtl` with 1024/2048/4096 BaseColor, Normal, and Metallic-Roughness maps.
+- 🖼️ **DINOv3 vision encoder** — 100% weight matched feature extraction.
 
 ## Requirements
 
@@ -25,7 +32,7 @@ Generate high-quality 3D meshes from single images using quantized 1.3B-paramete
 1. Clone into ComfyUI custom nodes:
 ```bash
 cd ComfyUI/custom_nodes
-git clone https://github.com/YOUR_USERNAME/ComfyUI-Trellis2-GGUF.git
+git clone https://github.com/duyphan0503/ComfyUI-Trellis2-GGUF.git
 ```
 
 2. Install dependencies:
@@ -34,17 +41,77 @@ cd ComfyUI-Trellis2-GGUF
 pip install -r requirements.txt
 ```
 
-3. Download GGUF models from [Aero-Ex/Trellis2-GGUF](https://huggingface.co/Aero-Ex/Trellis2-GGUF/tree/main):
+3. Download models from [Aero-Ex/Trellis2-GGUF](https://huggingface.co/Aero-Ex/Trellis2-GGUF/tree/main).
 ```
-models/diffusion_models/trellis2-gguf/
-├── ss_flow_img_dit_1_3B_64_bf16_Q4_K_M.gguf        (752 MB)
-├── slat_flow_img2shape_dit_1_3B_512_bf16_Q4_K_M.gguf (753 MB)
-└── slat_flow_imgshape2tex_dit_1_3B_512_bf16_Q4_K_M.gguf (753 MB)
+models/
+├── diffusion_models/trellis2-gguf/
+│   ├── ss_flow_img_dit_1_3B_64_bf16_Q4_K_M.gguf
+│   ├── slat_flow_img2shape_dit_1_3B_512_bf16_Q4_K_M.gguf
+│   └── slat_flow_imgshape2tex_dit_1_3B_512_bf16_Q4_K_M.gguf
+└── Trellis2/
+    ├── Vision/dinov3-vitl16-pretrain-lvd1689m.safetensors
+    ├── decoders/Stage1/ss_dec_conv3d_16l8_fp16.safetensors
+    ├── decoders/Stage2/{shape_dec,tex_dec}_next_dc_f16c32_fp16.safetensors
+    └── texture/slat_flow_imgshape2tex_dit_1_3B_512_bf16_fp8.safetensors
 ```
 
-4. Restart ComfyUI.
+## Modular Nodes Guide
+
+| Node Name | Description |
+|---|---|
+| **Trellis-2 Model Optimizer** | Selects, downloads, and configures GGUF models and quality presets. |
+| **Trellis-2 Image Preprocessor** | Removes background (white/black/solid), centers and pads subject. |
+| **Trellis-2 Image Encoder (DINOv3)** | Extracts dense patch conditioning features from input image. |
+| **Trellis-2 Sparse Structure (Stage 1)** | Generates 3D sparse structure / occupancy grid from image features. |
+| **Trellis-2 Shape Generation (Stage 2)** | **(Node tạo Shape)** Generates 3D shape latents & geometric triangle mesh. |
+| **Trellis-2 Texture Generation (Stage 3)** | **(Node tạo Texture)** Generates 3D PBR materials from shape latents. |
+| **Trellis-2 Texture Projector & PBR Baker** | **(Ultra Crisp Texture)** Projects high-res input photo onto 3D mesh with angle attenuation, tangent-space normal maps, and 1024/2048/4096 PBR maps. |
+| **Trellis-2 UV Unwrap** | Smart multi-chart UV unwrapping and atlas packing. |
+| **Trellis-2 PBR Material Adjust** | Fine-tunes metallic, roughness, normal depth, brightness, contrast, and saturation. |
+| **Trellis-2 Mesh Post-Process** | Laplacian smoothing, hole filling, watertight cleanup, face simplification. |
+| **Trellis-2 GLB Export** | Exports textured GLB model and outputs live 3D preview image in ComfyUI. |
+| **Trellis-2 OBJ Export** | Exports Wavefront OBJ + MTL + high-res PNG textures. |
+
+Workflow file: `workflows/trellis2_modular_pipeline.json`
+
+5. Restart ComfyUI.
 
 ## Nodes
+
+### ✅ Trellis-2 Native Production (O-Voxel + PBR)
+
+The recommended production node. It runs the complete 512 pipeline through the
+validated `trellis.cpp` CUDA backend using Aero-Ex weights and exports a
+UV-unwrapped GLB with decoded
+base color, metallic, roughness and alpha. This profile does not generate or
+claim a normal map. Missing runtime/models, GPU fallback, or a failed native
+stage causes the node to fail instead of fabricating output.
+
+The first run builds `models/Trellis2/native_cache/<quant>_512`. Flow GGUF
+quantized blocks are copied byte-for-byte while ten official tensor names are
+adapted for the native runtime. Decoder and DINOv3 safetensors are repackaged as
+F16/F32 GGUF without requantization. Current Aero-Ex quantized texture-flow
+artifacts contain zeroed learned tensors; the adapter detects and restores them
+from the matching Aero-Ex FP8 checkpoint and records the repair count in
+`production_summary`.
+
+Load `workflows/trellis2_native_production_rtx3050.json`.
+
+### Direct ilintar Q4 workflow
+
+`workflows/trellis2_ilintar_q4_native_preview3d.json` uses the native
+`Trellis-2 Native Q4 (ilintar GGUF)` node and ComfyUI's built-in `Preview3D`.
+It expects the files from
+`ilintar/trellis2-gguf/q4` to be placed directly in
+`ComfyUI/models/trellis2-native/models` with the native names
+`ss_flow.gguf`, `shape_flow_512.gguf`, `tex_flow_512.gguf`, the three decoder
+files, `dinov3.gguf`, and `birefnet.gguf`. This path does not use the Aero
+adapter or generic `ComfyUI-GGUF`, because those loaders do not implement the
+Trellis sparse decoder topology.
+
+### ✅ Trellis-2 Production Preflight
+
+Run this after Model Optimizer and before generation. It validates every selected asset and, when checkpoints are present, requires a 100% key/shape match for all decoder and encoder safetensors. It also reports the active runtime (`gguf_compat`) explicitly.
 
 ### 🔧 Trellis-2 GGUF Model Optimizer
 Select quality preset, quantization level, and resolution. Downloads missing models automatically.
@@ -60,7 +127,7 @@ Extracts dense patch features from input image using DINOv3 ViT-L/16.
 
 | Input | Type | Output |
 |-------|------|--------|
-| IMAGE | image | `[1, 196, 1024]` features |
+| IMAGE | image | `[1, 1029, 1024]` features at 512px (CLS + 4 registers + 32² patches) |
 
 ### ⚡ Trellis-2 Sparse Structure (Stage 1)
 Generates a 3D occupancy grid from image features.
@@ -68,8 +135,9 @@ Generates a 3D occupancy grid from image features.
 ### 🗿 Trellis-2 Shape Generation (Stage 2)
 Generates shape latents and extracts a triangle mesh.
 
-### 🎨 Trellis-2 Texture Generation (Stage 3)
-Applies PBR texture to the mesh using image and shape conditioning.
+### 🎨 Trellis-2 Texture Generation (Stage 3, diagnostic)
+Produces coordinate-preserving compatibility material output. Use the native
+production node for learned texture decoding and production PBR.
 
 ### ✂️ Trellis-2 Mesh Extract
 Extracts triangle mesh from sparse occupancy grid via marching cubes.
@@ -82,7 +150,14 @@ Exports textured mesh to GLB format with preview image.
 
 ## Workflow
 
-Load the sample workflow from `workflows/trellis2_full_pipeline.json`:
+For production load `workflows/trellis2_native_production_rtx3050.json`:
+
+```
+Image → [Native DINOv3 → SS → Shape O-Voxel → Texture PBR → GLB] → Preview
+```
+
+The modular diagnostic workflow remains available at
+`workflows/trellis2_rtx3050_complete.json`:
 
 ```
 Image → [DINOv3 Encoder] → [Stage 1: Sparse] → [Stage 2: Shape] → [Stage 3: Texture] → [Post-Process] → [GLB Export]
@@ -102,11 +177,11 @@ Each generation stage uses a 1.3B-parameter Diffusion Transformer (DiT) with:
 
 | Stage | Model | VRAM | Duration |
 |-------|-------|------|----------|
-| Encoder | DINOv3 ViT-L/16 | ~1.1 GB | ~2s |
-| Stage 1 | Sparse Structure | ~0.8 GB | ~10s |
-| Stage 2 | Shape Generation | ~0.8 GB | ~10s |
-| Stage 3 | Texture Generation | ~0.8 GB | ~10s |
-| **Peak** | | **~1.1 GB** | **~32s** |
+| Encoder | DINOv3 ViT-L/16 | sequential | hardware-dependent |
+| Stage 1 | Sparse Structure | sequential | hardware-dependent |
+| Stage 2 | Shape Generation + O-Voxel | sequential | hardware-dependent |
+| Stage 3 | Texture Generation + UV bake | sequential | hardware-dependent |
+| **Peak** | | **fits tested 4GB RTX 3050 profile** | **typically minutes** |
 
 Models are loaded sequentially — only one in VRAM at a time.
 

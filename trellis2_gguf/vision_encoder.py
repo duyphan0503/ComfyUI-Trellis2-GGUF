@@ -24,7 +24,9 @@ import torch.nn.functional as F
 logger = logging.getLogger("Trellis2.Vision")
 
 # Preprocessing constants from preprocessor_config.json
-IMAGE_SIZE = 224
+# TRELLIS.2 trains image conditioning at 512px. DINOv3 RoPE supports this
+# dynamic resolution (32x32 patches plus CLS/register tokens).
+IMAGE_SIZE = 512
 IMAGE_MEAN = (0.485, 0.456, 0.406)
 IMAGE_STD = (0.229, 0.224, 0.225)
 
@@ -344,10 +346,47 @@ class DINOv3Encoder:
         device: str | torch.device = "cpu",
     ):
         self.device = torch.device(device)
-        self.model = DINOv3ViTL16()
-        load_dinov3_weights(self.model, model_path)
+        # Use Hugging Face's reference DINOv3 ViT implementation. The former
+        # local approximation omitted DINOv3 RoPE and register tokens, so even
+        # a 415/415 shape match produced conditioning from a different network.
+        from transformers.models.dinov3_vit.configuration_dinov3_vit import DINOv3ViTConfig
+        from transformers.models.dinov3_vit.modeling_dinov3_vit import DINOv3ViTModel
+
+        config = DINOv3ViTConfig(
+            hidden_size=1024,
+            intermediate_size=4096,
+            num_hidden_layers=24,
+            num_attention_heads=16,
+            num_register_tokens=4,
+            patch_size=16,
+            image_size=224,
+            layer_norm_eps=1e-6,
+            layerscale_value=1e-5,
+        )
+        self.model = DINOv3ViTModel(config)
+        source_sd = _load_safetensors_weights(Path(model_path))
+        result = self.model.load_state_dict(source_sd, strict=True)
+        if result.missing_keys or result.unexpected_keys:
+            raise RuntimeError(
+                f"DINOv3 strict load failed: missing={result.missing_keys}, "
+                f"unexpected={result.unexpected_keys}"
+            )
+        logger.info("DINOv3 reference model: 415/415 keys loaded strictly; RoPE and 4 register tokens enabled")
         self.model.eval()
         self.model.to(self.device)
+
+    def _extract_features(self, image: torch.Tensor) -> torch.Tensor:
+        """Mirror TRELLIS.2 DinoV3FeatureExtractor.extract_features."""
+        image = image.to(self.model.embeddings.patch_embeddings.weight.dtype)
+        hidden_states = self.model.embeddings(image, bool_masked_pos=None)
+        position_embeddings = self.model.rope_embeddings(image)
+        for layer_module in self.model.layer:
+            hidden_states = layer_module(
+                hidden_states,
+                position_embeddings=position_embeddings,
+            )
+        # Upstream intentionally uses parameter-free LayerNorm here.
+        return F.layer_norm(hidden_states, hidden_states.shape[-1:])
 
     def preprocess(
         self,
@@ -417,8 +456,10 @@ class DINOv3Encoder:
         if use_fp16:
             img = img.half()
             self.model.half()
-        features = self.model(img, return_cls=return_cls)
-        return features.float()  # Always return fp32
+        features = self._extract_features(img)
+        if return_cls:
+            features = features[:, :1]
+        return features.float()  # [B, 1029, 1024] at 512px; always fp32
 
     def to(self, device: str | torch.device) -> "DINOv3Encoder":
         self.device = torch.device(device)

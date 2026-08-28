@@ -159,7 +159,8 @@ class Trellis2ImagePreprocessor:
     """Preprocess input images for optimal 3D reconstruction and sharp texturing.
 
     Features:
-    - SOTA AI background removal using RMBG-2.0 / BiRefNet (pixel-perfect hair, glass, and silhouette edges)
+    - SOTA AI background removal using RMBG-2.0 in FP16 from /media/dp/DP/ComfyUI/models/RMBG/RMBG-2.0/model.safetensors
+    - Flexible device selection: CUDA (FP16 fast & low VRAM) or CPU
     - Optional external mask input from ANY ComfyUI segmenter node (SAM2, Florence2, LayerMask, etc.)
     - Automatic bounding box detection, centering, square padding, and 512x512 standardization.
     """
@@ -169,10 +170,7 @@ class Trellis2ImagePreprocessor:
         return {
             "required": {
                 "image": ("IMAGE",),
-                "bg_mode": (
-                    ("birefnet_rmbg2 (SOTA AI)", "alpha_channel", "auto_threshold", "white_bg", "black_bg", "passthrough"),
-                    {"default": "birefnet_rmbg2 (SOTA AI)"},
-                ),
+                "device": (("cuda", "cpu", "auto"), {"default": "cuda"}),
             },
             "optional": {
                 "mask": ("MASK",),
@@ -190,32 +188,18 @@ class Trellis2ImagePreprocessor:
     def preprocess(
         self,
         image,
-        bg_mode="birefnet_rmbg2 (SOTA AI)",
+        device="cuda",
         mask=None,
         threshold=0.50,
         padding_percent=0.10,
         smooth_edges=True,
     ):
         extract_smart_foreground = _runtime_module("bg_remover").extract_smart_foreground
-        
-        mode_str = "rmbg-2.0"
-        if "rmbg" in bg_mode.lower() or "birefnet" in bg_mode.lower():
-            mode_str = "rmbg-2.0"
-        elif "alpha" in bg_mode.lower():
-            mode_str = "alpha"
-        elif "white" in bg_mode.lower():
-            mode_str = "white_bg"
-        elif "black" in bg_mode.lower():
-            mode_str = "black_bg"
-        elif "threshold" in bg_mode.lower():
-            mode_str = "auto_threshold"
-        else:
-            mode_str = "passthrough"
 
         out_img, out_mask = extract_smart_foreground(
             image=image,
             external_mask=mask,
-            mode=mode_str,
+            device=device,
             threshold=threshold,
             padding_percent=padding_percent,
             smooth_edges=smooth_edges,

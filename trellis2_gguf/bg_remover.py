@@ -23,57 +23,43 @@ logger = logging.getLogger("Trellis2.BGRemover")
 
 
 def _find_birefnet_model_paths() -> Optional[Tuple[str, str, str]]:
-    """Locate local BiRefNet / RMBG-2.0 model weights and code files."""
+    """Locate RMBG-2.0 model weights and code files."""
+    primary_dir = Path("/media/dp/DP/ComfyUI/models/RMBG/RMBG-2.0")
+    if (primary_dir / "model.safetensors").exists():
+        weights = primary_dir / "model.safetensors"
+        code_file = primary_dir / "birefnet.py"
+        cfg_file = primary_dir / "BiRefNet_config.py"
+        if not code_file.exists():
+            code_file = Path("/media/dp/DP/ComfyUI/models/BiRefNet/RMBG-2.0/birefnet.py")
+        if not cfg_file.exists():
+            cfg_file = Path("/media/dp/DP/ComfyUI/models/BiRefNet/RMBG-2.0/BiRefNet_config.py")
+        if weights.exists() and code_file.exists() and cfg_file.exists():
+            return str(weights), str(code_file), str(cfg_file)
+
     search_dirs = [
-        Path("/media/dp/DP/ComfyUI/models/BiRefNet/RMBG-2.0"),
         Path("/media/dp/DP/ComfyUI/models/RMBG/RMBG-2.0"),
+        Path("/media/dp/DP/ComfyUI/models/BiRefNet/RMBG-2.0"),
         Path("/media/dp/DP/ComfyUI/models/RMBG/BiRefNet"),
-        Path("models/BiRefNet/RMBG-2.0"),
-        Path("models/RMBG/RMBG-2.0"),
     ]
 
     try:
         import folder_paths
         models_dir = Path(folder_paths.models_dir)
-        search_dirs.insert(0, models_dir / "BiRefNet" / "RMBG-2.0")
-        search_dirs.insert(1, models_dir / "RMBG" / "RMBG-2.0")
-        search_dirs.insert(2, models_dir / "RMBG" / "BiRefNet")
+        search_dirs.insert(0, models_dir / "RMBG" / "RMBG-2.0")
+        search_dirs.insert(1, models_dir / "BiRefNet" / "RMBG-2.0")
     except Exception:
         pass
 
     for d in search_dirs:
         if not d.exists():
             continue
-
-        # Look for model.safetensors or BiRefNet-general.safetensors
-        weights = None
-        for w_name in ["model.safetensors", "BiRefNet-general.safetensors", "BiRefNet_dynamic.safetensors", "BiRefNet-HR.safetensors"]:
-            cand = d / w_name
-            if cand.exists():
-                weights = cand
-                break
-        if weights is None:
+        weights = d / "model.safetensors"
+        if not weights.exists():
             safes = list(d.glob("*.safetensors"))
             if safes:
                 weights = safes[0]
-
-        # Look for birefnet.py
         code_file = d / "birefnet.py"
-        if not code_file.exists():
-            # Check sibling dirs
-            for parent in [d.parent / "RMBG-2.0", d.parent / "BiRefNet"]:
-                if (parent / "birefnet.py").exists():
-                    code_file = parent / "birefnet.py"
-                    break
-
-        # Look for BiRefNet_config.py
         cfg_file = d / "BiRefNet_config.py"
-        if not cfg_file.exists():
-            for parent in [d.parent / "RMBG-2.0", d.parent / "BiRefNet"]:
-                if (parent / "BiRefNet_config.py").exists():
-                    cfg_file = parent / "BiRefNet_config.py"
-                    break
-
         if weights and weights.exists() and code_file and code_file.exists() and cfg_file and cfg_file.exists():
             return str(weights), str(code_file), str(cfg_file)
 
@@ -83,9 +69,9 @@ def _find_birefnet_model_paths() -> Optional[Tuple[str, str, str]]:
 def run_birefnet_segmentation(
     image_np: np.ndarray,
     process_res: int = 1024,
-    device: Optional[str] = None,
+    device: Optional[str] = "cuda",
 ) -> np.ndarray:
-    """Run BiRefNet (RMBG-2.0) background segmentation on an RGB image [H, W, 3].
+    """Run RMBG-2.0 background segmentation in FP16 on CUDA (or FP32 on CPU).
 
     Returns:
         mask: float32 numpy array [H, W] with values in [0.0, 1.0] (1.0 = foreground).
@@ -96,14 +82,18 @@ def run_birefnet_segmentation(
     paths = _find_birefnet_model_paths()
     if paths is None:
         raise FileNotFoundError(
-            "BiRefNet / RMBG-2.0 model files not found in models/RMBG or models/BiRefNet."
+            "RMBG-2.0 model files not found at /media/dp/DP/ComfyUI/models/RMBG/RMBG-2.0/model.safetensors"
         )
 
     weights_path, code_path, cfg_path = paths
-    if device is None:
+    if device is None or device == "auto":
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    elif device == "cuda" and torch.cuda.is_available():
+        device = "cuda:0"
 
-    logger.info("Running SOTA RMBG-2.0 / BiRefNet background segmentation on %s...", device)
+    dev = torch.device(device)
+    use_half = dev.type == "cuda"
+    logger.info("Running RMBG-2.0 (FP16=%s) on %s from %s...", use_half, dev, weights_path)
 
     # 1. Load config
     spec_cfg = importlib.util.spec_from_file_location("BiRefNet_config_runtime", cfg_path)
@@ -112,9 +102,14 @@ def run_birefnet_segmentation(
     sys.modules["BiRefNet_config"] = mod_cfg
     spec_cfg.loader.exec_module(mod_cfg)
 
-    # 2. Load model code with in-memory relative import patch
+    # 2. Load model code with in-memory relative import & FP16 dtype patch
     with open(code_path, "r", encoding="utf-8") as f:
         code_str = f.read().replace("from .BiRefNet_config", "from BiRefNet_config")
+        # Ensure FP16 matrix multiplication succeeds regardless of intermediate softmax/mask dtypes
+        code_str = code_str.replace(
+            "x = (attn @ v).transpose(1, 2).reshape(B_, N, C)",
+            "x = (attn.to(v.dtype) @ v).transpose(1, 2).reshape(B_, N, C)"
+        )
 
     mod_biref = types.ModuleType("birefnet_runtime")
     sys.modules["birefnet_runtime"] = mod_biref
@@ -127,10 +122,10 @@ def run_birefnet_segmentation(
     sd = load_file(weights_path)
     model.load_state_dict(sd)
 
-    dev = torch.device(device)
-    use_half = dev.type == "cuda"
     if use_half:
         model.half()
+    else:
+        model.float()
     model.eval().to(dev)
 
     # 4. Prepare image tensor [1, 3, process_res, process_res]
@@ -149,6 +144,8 @@ def run_birefnet_segmentation(
 
     if use_half:
         inp = inp.half()
+    else:
+        inp = inp.float()
     inp = inp.to(dev)
 
     # 5. Predict segmentation mask
@@ -177,20 +174,20 @@ def run_birefnet_segmentation(
 def extract_smart_foreground(
     image: Union[torch.Tensor, np.ndarray],
     external_mask: Optional[Union[torch.Tensor, np.ndarray]] = None,
-    mode: str = "rmbg-2.0",
+    device: str = "cuda",
     threshold: float = 0.50,
     padding_percent: float = 0.10,
     smooth_edges: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Smart background removal, centering, and square padding for 3D reconstruction.
+    """Smart background removal using RMBG-2.0 (FP16), centering, and square padding.
 
     Args:
         image: Input image [B, H, W, C] or [H, W, C] (float32 [0, 1])
         external_mask: Optional external mask tensor/array from any segmenter node
-        mode: "rmbg-2.0", "birefnet", "alpha", "auto_threshold", "passthrough"
+        device: "cuda", "cpu", or "auto"
         threshold: Binarization / cutoff threshold for mask
         padding_percent: Padding margin around centered object
-        smooth_edges: Apply bilateral/gaussian edge refinement
+        smooth_edges: Apply edge refinement
 
     Returns:
         (out_image [1, 512, 512, 3], out_mask [1, 512, 512])
@@ -222,33 +219,8 @@ def extract_smart_foreground(
         if mask_np.shape[:2] != (h, w):
             mask_np = cv2.resize(mask_np, (w, h), interpolation=cv2.INTER_LINEAR)
         mask = np.clip(mask_np, 0.0, 1.0)
-    elif mode in ("rmbg-2.0", "birefnet", "ai_smart"):
-        try:
-            mask = run_birefnet_segmentation(rgb)
-        except Exception as e:
-            logger.warning("RMBG-2.0 failed (%s), falling back to auto-threshold", e)
-            mask = None
-
-        if mask is None:
-            # Fallback to alpha or threshold
-            if img_np.shape[-1] == 4 and (img_np[..., 3] < 0.99).any():
-                mask = img_np[..., 3].copy()
-            else:
-                corners = [rgb[0, 0], rgb[0, -1], rgb[-1, 0], rgb[-1, -1]]
-                bg_color = np.mean(corners, axis=0)
-                diff = np.linalg.norm(rgb - bg_color, axis=-1)
-                is_bg = diff < 0.15
-                mask = (1.0 - is_bg.astype(np.float32))
-    elif mode == "alpha" and img_np.shape[-1] == 4:
-        mask = img_np[..., 3].copy()
-    elif mode == "auto_threshold":
-        corners = [rgb[0, 0], rgb[0, -1], rgb[-1, 0], rgb[-1, -1]]
-        bg_color = np.mean(corners, axis=0)
-        diff = np.linalg.norm(rgb - bg_color, axis=-1)
-        is_bg = diff < (1.0 - threshold + 0.05)
-        mask = (1.0 - is_bg.astype(np.float32))
-    else:  # passthrough
-        mask = np.ones((h, w), dtype=np.float32)
+    else:
+        mask = run_birefnet_segmentation(rgb, device=device)
 
     # 2. Refine mask edges
     if smooth_edges and mask is not None:

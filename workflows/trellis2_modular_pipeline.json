@@ -43,7 +43,7 @@
       "order": 2,
       "mode": 0,
       "properties": {"Node name for S&R": "Trellis2ImagePreprocessor"},
-      "widgets_values": ["birefnet_rmbg2 (SOTA AI)", 0.50, 0.10, true],
+      "widgets_values": ["cuda", 0.10, 0.50, true],
       "inputs": [
         {"name": "image", "type": "IMAGE", "link": 2}
       ],

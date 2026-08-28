@@ -379,7 +379,12 @@ class Trellis2Pipeline:
             invalid = int((~torch.isfinite(occupancy)).sum().item())
             self._fallback_or_raise("stage1", f"structure decoder returned {invalid} NaN/Inf values")
             occupancy = torch.nan_to_num(occupancy, nan=0.0, posinf=1.0, neginf=0.0)
-        sparse = occupancy_to_sparse(occupancy, threshold=0.5)
+        max_sparse_tokens = int(
+            self.bundle.get("metadata", {}).get("max_sparse_tokens", 8192)
+        )
+        sparse = occupancy_to_sparse(
+            occupancy, threshold=0.5, max_tokens=max_sparse_tokens,
+        )
         logger.info(
             "Stage 1 sparse topology: %d/%d active voxels at %d³; selection=%s; "
             "effective_threshold=%.6f; all output coordinates will be preserved downstream",

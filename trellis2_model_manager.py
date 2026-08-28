@@ -402,8 +402,9 @@ class Trellis2ModelManager:
                 "quality_profile": profile,
                 "selected_assets": list(resolved_assets.keys()) + list(resolved_shared_assets.keys()),
                 "runtime": "gguf_compat",
-                # Official 512 training profile uses max_tokens=8192. Stage 1
-                # never prunes coordinates; this is only a fail-fast VRAM gate.
+                # Official 512 training profile uses max_tokens=8192. Apply
+                # the budget while Stage 1 finalizes topology; downstream
+                # stages preserve every selected coordinate.
                 "max_sparse_tokens": 8192,
                 "sparse_resolution": 32,
             },

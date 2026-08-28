@@ -1,6 +1,7 @@
 import unittest
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -10,9 +11,71 @@ from trellis2_gguf.aero_native_adapter import _rewrite_flow_gguf
 from trellis2_gguf.native_backend import validate_native_backend
 from trellis2_gguf.representations import SparseLatent, occupancy_to_sparse
 from trellis2_gguf.sampler import FlowEulerGuidanceIntervalSampler
+from trellis2_gguf.pipelines.trellis2_pipeline import Trellis2Pipeline
 
 
 class ProductionGateTests(unittest.TestCase):
+    def test_stage1_applies_sparse_token_budget_before_topology_is_finalized(self):
+        """A missing Stage-1 budget must not surface later as a Stage-2 refusal."""
+        budget = 8
+        occupancy = torch.linspace(0.6, 1.0, 32 ** 3).reshape(1, 32, 32, 32)
+
+        class FakeFlow(torch.nn.Module):
+            in_channels = 1
+
+        class FakeSampler:
+            last_numerical_recovery = False
+
+            def sample(self, **_kwargs):
+                return torch.zeros(1, 16 ** 3, 1)
+
+        class FakeDecoder(torch.nn.Module):
+            def __init__(self, in_channels):
+                super().__init__()
+                self.in_channels = in_channels
+
+            def decode_to_occupancy(self, _latents):
+                return occupancy
+
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            flow_path = directory / "stage1.gguf"
+            decoder_path = directory / "stage1-decoder.safetensors"
+            flow_path.touch()
+            decoder_path.touch()
+            pipeline = Trellis2Pipeline({
+                "assets": {"sparse_structure_flow_model": str(flow_path)},
+                "shared_assets": {"structure_decoder": str(decoder_path)},
+                "metadata": {
+                    "max_sparse_tokens": budget,
+                    "sparse_resolution": 32,
+                },
+            })
+            pipeline.sampler = FakeSampler()
+            pipeline.vram.choose_device = lambda _size: torch.device("cpu")
+
+            with (
+                patch(
+                    "trellis2_gguf.pipelines.trellis2_pipeline.create_model_from_gguf",
+                    return_value=FakeFlow(),
+                ),
+                patch(
+                    "trellis2_gguf.pipelines.trellis2_pipeline.SparseStructureDecoder",
+                    FakeDecoder,
+                ),
+                patch(
+                    "trellis2_gguf.pipelines.trellis2_pipeline.load_decoder_weights",
+                    return_value=None,
+                ),
+            ):
+                sparse = pipeline.run_sparse_structure(torch.zeros(1, 1, 1))
+
+        self.assertEqual(len(sparse.coords), budget)
+        self.assertEqual(sparse.metadata["candidate_count"], 32 ** 3)
+        self.assertEqual(sparse.metadata["selected_count"], budget)
+        self.assertEqual(sparse.metadata["selection"], "top_confidence_budget")
+        self.assertTrue(sparse.metadata["coordinates_preserved_downstream"])
+
     def test_sparse_coordinates_survive_transport(self):
         occupancy = torch.zeros(1, 4, 4, 4)
         occupancy[0, 1, 2, 3] = 0.9

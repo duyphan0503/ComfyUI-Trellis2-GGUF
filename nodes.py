@@ -158,8 +158,10 @@ class Trellis2Preflight:
 class Trellis2ImagePreprocessor:
     """Preprocess input images for optimal 3D reconstruction and sharp texturing.
 
-    Removes solid/white backgrounds, centers the subject, and provides
-    a clean foreground mask for sharp camera-projection texturing.
+    Features:
+    - SOTA AI background removal using RMBG-2.0 / BiRefNet (pixel-perfect hair, glass, and silhouette edges)
+    - Optional external mask input from ANY ComfyUI segmenter node (SAM2, Florence2, LayerMask, etc.)
+    - Automatic bounding box detection, centering, square padding, and 512x512 standardization.
     """
 
     @classmethod
@@ -168,11 +170,15 @@ class Trellis2ImagePreprocessor:
             "required": {
                 "image": ("IMAGE",),
                 "bg_mode": (
-                    ("auto_threshold", "white_bg", "black_bg", "alpha_channel", "passthrough"),
-                    {"default": "auto_threshold"},
+                    ("birefnet_rmbg2 (SOTA AI)", "alpha_channel", "auto_threshold", "white_bg", "black_bg", "passthrough"),
+                    {"default": "birefnet_rmbg2 (SOTA AI)"},
                 ),
-                "threshold": ("FLOAT", {"default": 0.95, "min": 0.0, "max": 1.0, "step": 0.01}),
+            },
+            "optional": {
+                "mask": ("MASK",),
+                "threshold": ("FLOAT", {"default": 0.50, "min": 0.0, "max": 1.0, "step": 0.01}),
                 "padding_percent": ("FLOAT", {"default": 0.10, "min": 0.0, "max": 0.40, "step": 0.02}),
+                "smooth_edges": ("BOOLEAN", {"default": True}),
             },
         }
 
@@ -181,68 +187,40 @@ class Trellis2ImagePreprocessor:
     FUNCTION = "preprocess"
     CATEGORY = "Trellis2-GGUF"
 
-    def preprocess(self, image, bg_mode="auto_threshold", threshold=0.95, padding_percent=0.10):
-        # ComfyUI Image is [B, H, W, C] float32 in [0, 1]
-        img_np = image[0].detach().cpu().numpy().copy()
-        h, w = img_np.shape[:2]
-
-        if bg_mode == "alpha_channel" and img_np.shape[-1] == 4:
-            mask = img_np[..., 3]
-            rgb = img_np[..., :3]
-        elif bg_mode == "white_bg":
-            rgb = img_np[..., :3]
-            is_bg = (rgb > threshold).all(axis=-1)
-            mask = (1.0 - is_bg.astype(np.float32))
-        elif bg_mode == "black_bg":
-            rgb = img_np[..., :3]
-            is_bg = (rgb < (1.0 - threshold)).all(axis=-1)
-            mask = (1.0 - is_bg.astype(np.float32))
-        elif bg_mode == "auto_threshold":
-            rgb = img_np[..., :3]
-            # Sample image corners to detect background color
-            corners = [rgb[0, 0], rgb[0, -1], rgb[-1, 0], rgb[-1, -1]]
-            bg_color = np.mean(corners, axis=0)
-            diff = np.linalg.norm(rgb - bg_color, axis=-1)
-            is_bg = diff < (1.0 - threshold + 0.05)
-            mask = (1.0 - is_bg.astype(np.float32))
-        else:  # passthrough
-            rgb = img_np[..., :3]
-            mask = np.ones((h, w), dtype=np.float32)
-
-        # Smooth mask slightly
-        mask_u8 = (np.clip(mask, 0, 1) * 255).astype(np.uint8)
-        mask_u8 = cv2.GaussianBlur(mask_u8, (3, 3), 0)
-        mask = mask_u8.astype(np.float32) / 255.0
-
-        # Center and square-pad foreground if mask is non-empty
-        fg_pixels = np.where(mask > 0.3)
-        if len(fg_pixels[0]) > 10:
-            ymin, ymax = fg_pixels[0].min(), fg_pixels[0].max()
-            xmin, xmax = fg_pixels[1].min(), fg_pixels[1].max()
-            crop_rgb = rgb[ymin:ymax+1, xmin:xmax+1]
-            crop_mask = mask[ymin:ymax+1, xmin:xmax+1]
-            box_h, box_w = crop_rgb.shape[:2]
-            max_dim = max(box_h, box_w)
-            target_size = int(max_dim / max(1.0 - 2 * padding_percent, 0.2))
-
-            canvas = np.ones((target_size, target_size, 3), dtype=np.float32)
-            canvas_mask = np.zeros((target_size, target_size), dtype=np.float32)
-
-            off_y = (target_size - box_h) // 2
-            off_x = (target_size - box_w) // 2
-
-            canvas[off_y:off_y+box_h, off_x:off_x+box_w] = crop_rgb
-            canvas_mask[off_y:off_y+box_h, off_x:off_x+box_w] = crop_mask
-
-            # Resize to standard 512x512
-            res_rgb = cv2.resize(canvas, (512, 512), interpolation=cv2.INTER_AREA)
-            res_mask = cv2.resize(canvas_mask, (512, 512), interpolation=cv2.INTER_AREA)
+    def preprocess(
+        self,
+        image,
+        bg_mode="birefnet_rmbg2 (SOTA AI)",
+        mask=None,
+        threshold=0.50,
+        padding_percent=0.10,
+        smooth_edges=True,
+    ):
+        extract_smart_foreground = _runtime_module("bg_remover").extract_smart_foreground
+        
+        mode_str = "rmbg-2.0"
+        if "rmbg" in bg_mode.lower() or "birefnet" in bg_mode.lower():
+            mode_str = "rmbg-2.0"
+        elif "alpha" in bg_mode.lower():
+            mode_str = "alpha"
+        elif "white" in bg_mode.lower():
+            mode_str = "white_bg"
+        elif "black" in bg_mode.lower():
+            mode_str = "black_bg"
+        elif "threshold" in bg_mode.lower():
+            mode_str = "auto_threshold"
         else:
-            res_rgb = rgb
-            res_mask = mask
+            mode_str = "passthrough"
 
-        out_img = torch.from_numpy(res_rgb).unsqueeze(0).float()
-        out_mask = torch.from_numpy(res_mask).unsqueeze(0).float()
+        out_img, out_mask = extract_smart_foreground(
+            image=image,
+            external_mask=mask,
+            mode=mode_str,
+            threshold=threshold,
+            padding_percent=padding_percent,
+            smooth_edges=smooth_edges,
+        )
+
         return (out_img, out_mask)
 
 

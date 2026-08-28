@@ -141,6 +141,8 @@ def refine_skin_texture(
         if mask_np.shape[:2] != (img_h, img_w):
             mask_np = cv2.resize(mask_np, (img_w, img_h), interpolation=cv2.INTER_LINEAR)
         mask_np = np.clip(mask_np, 0.0, 1.0)
+    elif img_np.shape[-1] == 4:
+        mask_np = np.clip(img_np[..., 3], 0.0, 1.0)
 
     # 2. Extract Photo Skin Mask
     skin_mask_photo = compute_skin_mask(

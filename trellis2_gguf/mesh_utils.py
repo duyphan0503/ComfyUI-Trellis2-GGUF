@@ -544,7 +544,7 @@ def project_image_to_mesh_texture(
     if mask is not None:
         if isinstance(mask, torch.Tensor):
             mask_np = mask.detach().cpu().float().numpy()
-            if mask_np.ndim == 3:
+            while mask_np.ndim > 2:
                 mask_np = mask_np[0]
         else:
             mask_np = np.asarray(mask, dtype=np.float32)
@@ -553,6 +553,8 @@ def project_image_to_mesh_texture(
         if mask_np.shape[:2] != (img_h, img_w):
             mask_np = cv2.resize(mask_np, (img_w, img_h), interpolation=cv2.INTER_LINEAR)
         mask_np = np.clip(mask_np, 0.0, 1.0)
+    elif img_np.shape[-1] == 4:
+        mask_np = np.clip(img_np[..., 3], 0.0, 1.0)
     else:
         # Auto-compute mask from background (white/gray background detection)
         is_bg = (img_rgb > 0.96).all(axis=-1) | (img_rgb < 0.02).all(axis=-1)

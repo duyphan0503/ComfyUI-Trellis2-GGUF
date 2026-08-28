@@ -170,6 +170,23 @@ class Trellis2Pipeline:
 
         return defaults
 
+    def _get_or_resolve_asset(self, asset_key: str, default_filename: str) -> str:
+        """Resolve model path from bundle, cache, or auto-download if missing."""
+        model_path = self.bundle.get("assets", {}).get(asset_key)
+        if model_path and Path(model_path).exists():
+            return model_path
+
+        from trellis2_model_manager import Trellis2ModelManager
+        manager = Trellis2ModelManager()
+        try:
+            resolved = manager.ensure_asset(default_filename, download_missing=True)
+            self.bundle.setdefault("assets", {})[asset_key] = resolved
+            return resolved
+        except Exception as exc:
+            if model_path and Path(model_path).exists():
+                return model_path
+            raise FileNotFoundError(f"Required model asset '{asset_key}' ({default_filename}) is missing: {exc}")
+
     def _sample_sparse_compat(
         self, stage: str, model_path: str, image_features: torch.Tensor,
         topology: SparseLatent, seed: Optional[int], params: Dict[str, Any],
@@ -178,24 +195,22 @@ class Trellis2Pipeline:
         """Run a coordinate-aware GGUF DiT over the actual sparse lattice."""
         if topology.batch_size != 1 or image_features.shape[0] != 1:
             raise RuntimeError("gguf_compat currently supports batch size 1 to avoid padding fake sparse tokens")
-        max_tokens = int(self.bundle.get("metadata", {}).get("max_sparse_tokens", 8192))
-        count = len(topology.coords)
-        if count > max_tokens:
-            raise RuntimeError(
-                f"{stage}: {count} active sparse tokens exceeds configured low-VRAM limit {max_tokens}. "
-                "No coordinates were dropped; production fidelity requires preserving the complete Stage-1 topology."
-            )
         device = self.vram.choose_device(800 * 1024 * 1024)
-        model_type = "shape" if stage == "stage2" else "texture"
-        model = create_model_from_gguf(model_path, model_type=model_type, device=device)
+        model = create_model_from_gguf(
+            model_path, model_type="texture" if stage == "stage3" else "shape", device=device,
+        )
         model.eval()
+
+        B = image_features.shape[0]
+        n_tokens = len(topology.coords)
+        out_ch = model.out_channels
+
         if seed is not None:
             torch.manual_seed(seed)
-        n_out = model.out_channels
-        noise = torch.randn(1, count, n_out, device=device)
-        coords = topology.coords[:, 1:].to(device=device, dtype=torch.long).unsqueeze(0)
+        noise = torch.randn(B, n_tokens, out_ch, device=device)
         cond = image_features.to(device)
         uncond = torch.zeros_like(cond)
+        coords = topology.coords[:, 1:].to(device=device, dtype=torch.long).unsqueeze(0)
         concat = concat_cond.feats.to(device).unsqueeze(0) if concat_cond is not None else None
 
         def model_fn(x, t, context):
@@ -245,10 +260,13 @@ class Trellis2Pipeline:
         if guidance_strength is not None:
             params["guidance_strength"] = guidance_strength
 
-        # Get model path from bundle
-        model_path = self.bundle.get("assets", {}).get("sparse_structure_flow_model")
-        if not model_path:
-            raise FileNotFoundError("sparse_structure_flow_model not found in bundle")
+        # Get model path from bundle or auto-resolve
+        quant = self.bundle.get("metadata", {}).get("quantization", "Q4_K_M")
+        if quant == "auto": quant = "Q4_K_M"
+        prec = self.bundle.get("metadata", {}).get("precision", "bf16")
+        if prec == "auto": prec = "bf16"
+        default_fn = f"refiner/ss_flow_img_dit_1_3B_64_{prec}_{quant}.gguf"
+        model_path = self._get_or_resolve_asset("sparse_structure_flow_model", default_fn)
 
         device = self.vram.choose_device(800 * 1024 * 1024)  # ~800MB estimate
         logger.info("Using device: %s for sparse structure model", device)
@@ -432,9 +450,14 @@ class Trellis2Pipeline:
                 params["steps"] = steps
             if guidance_strength is not None:
                 params["guidance_strength"] = guidance_strength
-            model_path = self.bundle.get("assets", {}).get("shape_slat_flow_model")
-            if not model_path or not Path(model_path).exists():
-                raise FileNotFoundError("stage2: required GGUF shape flow model is missing")
+            res = self.bundle.get("metadata", {}).get("resolution", "1024")
+            if res == "auto": res = "1024"
+            quant = self.bundle.get("metadata", {}).get("quantization", "Q4_K_M")
+            if quant == "auto": quant = "Q4_K_M"
+            prec = self.bundle.get("metadata", {}).get("precision", "bf16")
+            if prec == "auto": prec = "bf16"
+            default_fn = f"shape/slat_flow_img2shape_dit_1_3B_{res}_{prec}_{quant}.gguf"
+            model_path = self._get_or_resolve_asset("shape_slat_flow_model", default_fn)
             shape_slat = self._sample_sparse_compat(
                 "stage2", model_path, image_features, sparse_structure, seed, params, progress_callback,
             )
@@ -639,9 +662,14 @@ class Trellis2Pipeline:
                 params["steps"] = steps
             if guidance_strength is not None:
                 params["guidance_strength"] = guidance_strength
-            model_path = self.bundle.get("assets", {}).get("tex_slat_flow_model")
-            if not model_path or not Path(model_path).exists():
-                raise FileNotFoundError("stage3: required GGUF texture flow model is missing")
+            res = self.bundle.get("metadata", {}).get("resolution", "1024")
+            if res == "auto": res = "1024"
+            quant = self.bundle.get("metadata", {}).get("quantization", "Q4_K_M")
+            if quant == "auto": quant = "Q4_K_M"
+            prec = self.bundle.get("metadata", {}).get("precision", "bf16")
+            if prec == "auto": prec = "bf16"
+            default_fn = f"texture/slat_flow_imgshape2tex_dit_1_3B_{res}_{prec}_{quant}.gguf"
+            model_path = self._get_or_resolve_asset("tex_slat_flow_model", default_fn)
             shape_cond = shape_latents
             if self._shape_norm:
                 shape_mean = torch.tensor(

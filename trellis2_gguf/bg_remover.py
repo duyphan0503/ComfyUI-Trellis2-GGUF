@@ -233,8 +233,11 @@ def extract_smart_foreground(
         mask_u8 = cv2.bilateralFilter(mask_u8, d=5, sigmaColor=50, sigmaSpace=50)
         mask = mask_u8.astype(np.float32) / 255.0
 
-    # 3. Clean transparent background color bleeding (replace background with neutral white/gray)
-    clean_rgb = rgb * mask[..., None] + (1.0 - mask[..., None]) * np.array([1.0, 1.0, 1.0], dtype=np.float32)
+    # 3. Build RGBA image with pure foreground colors and alpha transparency mask
+    # Preserve original foreground pixels without white matte contamination
+    rgba_img = np.zeros((orig_h, orig_w, 4), dtype=np.float32)
+    rgba_img[..., :3] = rgb
+    rgba_img[..., 3] = mask
 
     # Determine output resolution (Preserve 1024x1024 or input resolution!)
     if str(target_resolution).lower() in ("original", "auto", "0", "none"):
@@ -251,40 +254,41 @@ def extract_smart_foreground(
         ymin, ymax = fg_pixels[0].min(), fg_pixels[0].max()
         xmin, xmax = fg_pixels[1].min(), fg_pixels[1].max()
 
-        crop_rgb = clean_rgb[ymin:ymax+1, xmin:xmax+1]
+        crop_rgba = rgba_img[ymin:ymax+1, xmin:xmax+1]
         crop_mask = mask[ymin:ymax+1, xmin:xmax+1]
 
-        box_h, box_w = crop_rgb.shape[:2]
+        box_h, box_w = crop_rgba.shape[:2]
         max_box_dim = max(box_h, box_w)
         canvas_dim = int(max_box_dim / max(1.0 - 2.0 * padding_percent, 0.2))
 
-        canvas_rgb = np.ones((canvas_dim, canvas_dim, 3), dtype=np.float32)
+        canvas_rgba = np.zeros((canvas_dim, canvas_dim, 4), dtype=np.float32)
         canvas_mask = np.zeros((canvas_dim, canvas_dim), dtype=np.float32)
 
         off_y = (canvas_dim - box_h) // 2
         off_x = (canvas_dim - box_w) // 2
 
-        canvas_rgb[off_y:off_y+box_h, off_x:off_x+box_w] = crop_rgb
+        canvas_rgba[off_y:off_y+box_h, off_x:off_x+box_w] = crop_rgba
         canvas_mask[off_y:off_y+box_h, off_x:off_x+box_w] = crop_mask
 
         # Resize to target dimension using high-quality Lanczos4 (sharpest interpolation)
         if canvas_dim != out_dim:
-            res_rgb = cv2.resize(canvas_rgb, (out_dim, out_dim), interpolation=cv2.INTER_LANCZOS4)
+            res_rgba = cv2.resize(canvas_rgba, (out_dim, out_dim), interpolation=cv2.INTER_LANCZOS4)
             res_mask = cv2.resize(canvas_mask, (out_dim, out_dim), interpolation=cv2.INTER_LANCZOS4)
         else:
-            res_rgb = canvas_rgb
+            res_rgba = canvas_rgba
             res_mask = canvas_mask
     else:
         if (orig_h, orig_w) != (out_dim, out_dim):
-            res_rgb = cv2.resize(clean_rgb, (out_dim, out_dim), interpolation=cv2.INTER_LANCZOS4)
+            res_rgba = cv2.resize(rgba_img, (out_dim, out_dim), interpolation=cv2.INTER_LANCZOS4)
             res_mask = cv2.resize(mask, (out_dim, out_dim), interpolation=cv2.INTER_LANCZOS4)
         else:
-            res_rgb = clean_rgb
+            res_rgba = rgba_img
             res_mask = mask
 
-    res_rgb = np.clip(res_rgb, 0.0, 1.0)
+    res_rgba = np.clip(res_rgba, 0.0, 1.0)
     res_mask = np.clip(res_mask, 0.0, 1.0)
 
-    out_img = torch.from_numpy(res_rgb).unsqueeze(0).float()
+    # Return standard ComfyUI RGBA [1, H, W, 4] with transparent background and [1, H, W] mask
+    out_img = torch.from_numpy(res_rgba).unsqueeze(0).float()
     out_mask = torch.from_numpy(res_mask).unsqueeze(0).float()
     return out_img, out_mask

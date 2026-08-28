@@ -222,7 +222,7 @@ class Trellis2ModelManager:
 
     @classmethod
     def stage_choices(cls) -> Tuple[str, ...]:
-        return ("shape", "texture", "full")
+        return ("full", "shape", "texture")
 
     def resolve_local_path(self, remote_path: str) -> Path:
         return self.cache_dir / Path(remote_path)
@@ -232,13 +232,20 @@ class Trellis2ModelManager:
         subfolder, filename = _split_remote_path(remote_path)
 
         # Check standard ComfyUI and custom model directories first to avoid redownloads
+        comfy_models = Path("/media/dp/DP/ComfyUI/models")
         possible_paths = [
             local_path,
             Path(self.base_path) / "diffusion_models" / "trellis2-gguf" / filename,
             Path(self.base_path) / "diffusion_models" / remote_path,
             Path(self.base_path) / "Trellis2" / filename,
             Path(self.base_path) / "Trellis2" / remote_path,
+            comfy_models / "diffusion_models" / "trellis2-gguf" / filename,
+            comfy_models / "diffusion_models" / remote_path,
+            comfy_models / "Trellis2" / filename,
+            comfy_models / "Trellis2" / remote_path,
         ]
+        if subfolder:
+            possible_paths.append(comfy_models / "Trellis2" / subfolder / filename)
 
         for p in possible_paths:
             if _is_valid_file(p):

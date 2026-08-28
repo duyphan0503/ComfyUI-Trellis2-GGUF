@@ -496,7 +496,76 @@ class Trellis2TextureProjector:
 
 
 # =====================================================================
-# Node 8: Trellis2 UV Unwrap
+# Node 8: Trellis2 Skin Texture Refiner (Photorealistic Skin & Pores)
+# =====================================================================
+
+class Trellis2SkinTextureRefiner:
+    """Refine and beautify skin textures for ultra-realistic human 3D models.
+
+    Preserves 3D mesh geometry and original PBR materials on clothing,
+    hair, eyes, and lips while applying:
+    - High-frequency skin pore & micro-detail extraction from the source photo
+    - Subsurface Scattering (SSS) light diffusion to eliminate artificial plastic sheen
+    - Anatomically realistic skin roughness mapping (0.45 - 0.58)
+    - Feature protection: eyes, hair, lips, clothes, and back-facing polygons
+    - Physically-based micro-pore normal map strictly on skin (no fake global Sobel)
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "mesh": (TRELLIS2_MESH_TYPE,),
+                "image": ("IMAGE",),
+            },
+            "optional": {
+                "mask": ("MASK",),
+                "pore_detail_strength": ("FLOAT", {"default": 0.85, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "subsurface_softness": ("FLOAT", {"default": 0.40, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "skin_roughness": ("FLOAT", {"default": 0.52, "min": 0.20, "max": 0.85, "step": 0.02}),
+                "protect_features": ("BOOLEAN", {"default": True}),
+                "micro_normal_strength": ("FLOAT", {"default": 0.60, "min": 0.0, "max": 2.0, "step": 0.05}),
+            },
+        }
+
+    RETURN_TYPES = (TRELLIS2_MESH_TYPE, "IMAGE", "IMAGE", "IMAGE")
+    RETURN_NAMES = ("refined_mesh", "albedo_texture", "normal_texture", "metallic_roughness_texture")
+    FUNCTION = "refine_skin"
+    CATEGORY = "Trellis2-GGUF"
+
+    def refine_skin(
+        self,
+        mesh,
+        image,
+        mask=None,
+        pore_detail_strength=0.85,
+        subsurface_softness=0.40,
+        skin_roughness=0.52,
+        protect_features=True,
+        micro_normal_strength=0.60,
+    ):
+        refine_skin_texture = _runtime_module("skin_refiner").refine_skin_texture
+
+        refined_mesh, albedo, normal_map, mr_map = refine_skin_texture(
+            mesh=mesh,
+            image=image,
+            mask=mask,
+            pore_detail_strength=pore_detail_strength,
+            subsurface_softness=subsurface_softness,
+            skin_roughness=skin_roughness,
+            protect_features=protect_features,
+            micro_normal_strength=micro_normal_strength,
+        )
+
+        albedo_t = torch.from_numpy(albedo[..., :3]).unsqueeze(0).float()
+        normal_t = torch.from_numpy(normal_map).unsqueeze(0).float()
+        mr_t = torch.from_numpy(mr_map).unsqueeze(0).float()
+
+        return (refined_mesh, albedo_t, normal_t, mr_t)
+
+
+# =====================================================================
+# Node 9: Trellis2 UV Unwrap
 # =====================================================================
 
 class Trellis2UVUnwrap:
@@ -930,6 +999,7 @@ NODE_CLASS_MAPPINGS: Dict[str, object] = {
     "Trellis2ShapeGeneration": Trellis2ShapeGeneration,
     "Trellis2TextureGeneration": Trellis2TextureGeneration,
     "Trellis2TextureProjector": Trellis2TextureProjector,
+    "Trellis2SkinTextureRefiner": Trellis2SkinTextureRefiner,
     "Trellis2UVUnwrap": Trellis2UVUnwrap,
     "Trellis2PBRMaterialAdjust": Trellis2PBRMaterialAdjust,
     "Trellis2MeshExtract": Trellis2MeshExtract,
@@ -943,6 +1013,7 @@ NODE_CLASS_MAPPINGS: Dict[str, object] = {
     # Aliases
     "Trellis2GGUFLoader": Trellis2ModelOptimizer,
     "Trellis2TextureEnhancer": Trellis2TextureProjector,
+    "Trellis2SkinRefiner": Trellis2SkinTextureRefiner,
     "Trellis2View3D": Trellis2Preview3D,
 }
 
@@ -956,6 +1027,8 @@ NODE_DISPLAY_NAME_MAPPINGS: Dict[str, str] = {
     "Trellis2TextureGeneration": "Trellis-2 Texture Generation (Stage 3)",
     "Trellis2TextureProjector": "Trellis-2 Texture Projector & PBR Baker (Ultra Crisp)",
     "Trellis2TextureEnhancer": "Trellis-2 Texture Enhancer",
+    "Trellis2SkinTextureRefiner": "Trellis-2 Skin Texture Refiner (Realistic Skin & Pores)",
+    "Trellis2SkinRefiner": "Trellis-2 Skin Refiner",
     "Trellis2UVUnwrap": "Trellis-2 UV Unwrap",
     "Trellis2PBRMaterialAdjust": "Trellis-2 PBR Material Adjust",
     "Trellis2MeshExtract": "Trellis-2 Mesh Extract",

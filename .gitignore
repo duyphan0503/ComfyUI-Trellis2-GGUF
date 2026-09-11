@@ -12,11 +12,16 @@ build/
 
 # Test outputs (large files, model outputs)
 scratch/output/
+scratch/output_test/
+scratch/fidelity_check/
+scratch/human_max_acceptance/
+scratch/human_max_best/
 scratch/*.jpg
 scratch/*.png
 scratch/*.glb
 scratch/*.obj
 scratch/*.mtl
+scratch/*.ply
 
 # Model weight files (too large for git)
 *.gguf

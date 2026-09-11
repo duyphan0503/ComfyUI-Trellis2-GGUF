@@ -49,7 +49,7 @@ def main():
     
     # 2. Image Preprocessor
     prep_node = Trellis2ImagePreprocessor()
-    proc_img, mask = prep_node.preprocess(img_tensor, bg_mode="white_bg")
+    proc_img, mask = prep_node.preprocess(img_tensor, device="cpu", threshold=0.50)
     logger.info("Preprocessed image: %s, mask: %s", proc_img.shape, mask.shape)
     
     # 3. Test UV Unwrap & Texture Projector with a dummy 3D geometry

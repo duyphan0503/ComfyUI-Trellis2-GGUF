@@ -14,8 +14,12 @@ def validate_bundle(bundle: Dict[str, Any], verify_decoder_weights: bool = True)
         report["checks"].append({"name": name, "ok": ok, "detail": detail})
         report["ok"] &= ok
 
-    check("runtime_mode", report["runtime"] == "gguf_compat",
-          "4GB path is gguf_compat; it is intentionally not native SC-VAE fidelity")
+    check(
+        "runtime_mode",
+        report["runtime"] == "native",
+        "Production fidelity requires the Trellis2NativeProductionV2 node; "
+        "gguf_compat modular stages are diagnostic-only approximations",
+    )
     for name, value in {**bundle.get("assets", {}), **bundle.get("shared_assets", {})}.items():
         check(f"asset:{name}", bool(value) and Path(value).is_file() and Path(value).stat().st_size > 0,
               str(value))

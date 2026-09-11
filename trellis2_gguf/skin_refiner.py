@@ -220,9 +220,21 @@ def refine_skin_texture(
     else:
         normal_map = np.full((atlas_size, atlas_size, 3), [0.5, 0.5, 1.0], dtype=np.float32)
 
-    # 5. Front Camera Projection strictly for Skin Areas
-    v_sx = np.clip(((verts[:, 0] + 1.0) * 0.5 * (img_w - 1)), 0, img_w - 1)
-    v_sy = np.clip(((1.0 - (verts[:, 1] + 1.0) * 0.5) * (img_h - 1)), 0, img_h - 1)
+    # 5. Front Camera Projection strictly for Skin Areas. Fit arbitrary mesh
+    # scale to the supplied foreground mask, matching the main projector.
+    projection_mask = mask_np if mask_np is not None else np.ones((img_h, img_w), dtype=np.float32)
+    foreground = np.argwhere(projection_mask > 0.05)
+    if len(foreground):
+        fg_y0, fg_x0 = foreground.min(axis=0)
+        fg_y1, fg_x1 = foreground.max(axis=0)
+    else:
+        fg_x0, fg_y0, fg_x1, fg_y1 = 0, 0, img_w - 1, img_h - 1
+    vx0, vy0 = verts[:, :2].min(axis=0)
+    vx1, vy1 = verts[:, :2].max(axis=0)
+    v_sx = fg_x0 + (verts[:, 0] - vx0) / max(float(vx1 - vx0), 1e-8) * (fg_x1 - fg_x0)
+    v_sy = fg_y1 - (verts[:, 1] - vy0) / max(float(vy1 - vy0), 1e-8) * (fg_y1 - fg_y0)
+    v_sx = np.clip(v_sx, 0, img_w - 1)
+    v_sy = np.clip(v_sy, 0, img_h - 1)
 
     skin_uv_weight = np.zeros((atlas_size, atlas_size), dtype=np.float32)
 
@@ -230,6 +242,7 @@ def refine_skin_texture(
     for face in faces:
         v_idx = face
         f_uv = (uvs[v_idx] * (atlas_size - 1)).astype(np.int32)
+        f_uv[:, 1] = (atlas_size - 1) - f_uv[:, 1]
         f_norms = normals[v_idx]
 
         # Normal visibility check (+Z front view dot product)

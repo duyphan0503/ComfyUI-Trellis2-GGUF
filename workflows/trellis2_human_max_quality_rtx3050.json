@@ -1,0 +1,70 @@
+{
+  "last_node_id": 3,
+  "last_link_id": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadImage",
+      "pos": [80, 180],
+      "size": [360, 330],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "properties": {"Node name for S&R": "LoadImage"},
+      "widgets_values": ["human_front.png", "image"],
+      "outputs": [
+        {"name": "IMAGE", "type": "IMAGE", "links": [1], "slot_index": 0},
+        {"name": "MASK", "type": "MASK", "links": null, "slot_index": 1}
+      ]
+    },
+    {
+      "id": 2,
+      "type": "Trellis2HumanMaxQuality",
+      "pos": [520, 130],
+      "size": [500, 430],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "properties": {"Node name for S&R": "Trellis2HumanMaxQuality"},
+      "widgets_values": [42, 4, 1024, 8192, 2048, true, "trellis2_human_max"],
+      "inputs": [{"name": "image", "type": "IMAGE", "link": 1}],
+      "outputs": [
+        {"name": "glb_path", "type": "STRING", "links": [2], "slot_index": 0},
+        {"name": "preview", "type": "IMAGE", "links": null, "slot_index": 1},
+        {"name": "quality_report", "type": "STRING", "links": null, "slot_index": 2}
+      ]
+    },
+    {
+      "id": 3,
+      "type": "Preview3D",
+      "pos": [1090, 90],
+      "size": [440, 590],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "properties": {"Node name for S&R": "Preview3D"},
+      "widgets_values": [],
+      "inputs": [{"name": "model_file", "type": "STRING", "link": 2}],
+      "outputs": []
+    }
+  ],
+  "links": [
+    [1, 1, 0, 2, 0, "IMAGE"],
+    [2, 2, 0, 3, 0, "STRING"]
+  ],
+  "groups": [
+    {
+      "title": "TRELLIS.2 Human Max Quality — 4× 1024 Geometry Screening → Winner Texture → Visibility UV Bake",
+      "bounding": [40, 50, 1530, 660],
+      "color": "#8b5d9e",
+      "font_size": 24
+    }
+  ],
+  "config": {},
+  "extra": {
+    "description": "Single-front-image human quality workflow for RTX 3050 4GB. Runs four geometry-only 1024 candidates, textures only the winner, and preserves unseen native PBR.",
+    "runtime": "trellis.cpp",
+    "profile": "Human Max Experimental TRELLIS Shape Q4_K_M 1024"
+  },
+  "version": 0.4
+}

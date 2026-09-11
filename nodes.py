@@ -33,6 +33,51 @@ except ImportError:
 logger = logging.getLogger("Trellis2.Nodes")
 
 
+def _shape_progress_card(image: torch.Tensor, message: str, value: int, total: int):
+    """Build a lightweight WebSocket preview while the native CLI is running."""
+    from PIL import Image, ImageDraw
+
+    source = image[0] if image.ndim == 4 else image
+    array = source.detach().cpu().float().clamp(0, 1).numpy()
+    if array.shape[-1] == 4:
+        array = array[..., :3]
+    source_image = Image.fromarray((array * 255.0).round().astype(np.uint8))
+    source_image.thumbnail((448, 384), Image.Resampling.BILINEAR)
+
+    canvas = Image.new("RGB", (512, 512), (24, 27, 33))
+    x = (canvas.width - source_image.width) // 2
+    canvas.paste(source_image, (x, 20))
+    draw = ImageDraw.Draw(canvas)
+    value = max(0, min(int(value), max(int(total), 1)))
+    total = max(int(total), 1)
+    fraction = value / total
+    bar = (32, 424, 480, 448)
+    draw.rounded_rectangle(bar, radius=8, fill=(48, 53, 64))
+    if value:
+        draw.rounded_rectangle(
+            (bar[0], bar[1], bar[0] + int((bar[2] - bar[0]) * fraction), bar[3]),
+            radius=8,
+            fill=(74, 144, 226),
+        )
+    clean_message = " ".join(str(message).split())[-72:]
+    draw.text((32, 402), "TRELLIS.2 — generating shape", fill=(235, 238, 245))
+    draw.text((32, 458), f"{value}/{total}  {clean_message}", fill=(190, 198, 214))
+    return canvas
+
+
+def _shape_preview_tuple(preview: torch.Tensor):
+    """Convert the final native tensor to ComfyUI's WebSocket preview tuple."""
+    from PIL import Image
+
+    array = preview.detach().cpu().float().numpy()
+    while array.ndim > 3:
+        array = array[0]
+    if array.max(initial=0.0) <= 1.0:
+        array = array * 255.0
+    image = Image.fromarray(np.clip(array, 0, 255).round().astype(np.uint8))
+    return ("PNG", image, None)
+
+
 def _runtime_module(name: str):
     """Import bundled runtime under both Comfy package and standalone execution."""
     if __package__:
@@ -332,63 +377,130 @@ class Trellis2SparseStructure:
 # Node 5: Trellis2 Shape Generation (1 Node to Generate Shape)
 # =====================================================================
 
-class Trellis2ShapeGeneration:
-    """Generate 3D Shape from image features (Stage 2).
+# =====================================================================
+# Node 5: Trellis2 Shape Generation (1 Node to Generate Shape)
+# =====================================================================
 
-    Produces geometric shape latents and a clean triangle mesh.
-    If 'sparse_structure' is not connected, it automatically executes
-    Stage 1 Sparse Structure internally!
+class Trellis2ShapeGeneration:
+    """Generate high-fidelity 3D shape geometry with real-time streaming progress.
+
+    Features:
+    - Native O-Voxel / FlexiDualGrid high-fidelity geometry decoding
+    - Direct in-node live visual preview without needing external PreviewImage node
+    - Native generative PBR atlas for unseen rear/side surfaces
+    - Seamless modular connection with Image, Mask, and Texture Projector
     """
 
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "bundle": (TRELLIS2_BUNDLE_TYPE,),
-                "image_features": (TRELLIS2_IMAGE_FEATURES_TYPE,),
+                "image": ("IMAGE",),
             },
             "optional": {
-                "sparse_structure": (TRELLIS2_SPARSE_STRUCTURE_TYPE,),
-                "steps": ("INT", {"default": 12, "min": 1, "max": 100}),
-                "guidance_strength": ("FLOAT", {"default": 7.5, "min": 0.0, "max": 30.0, "step": 0.5}),
-                "seed": ("INT", {"default": 0, "min": 0, "max": 2**32 - 1}),
+                "mask": ("MASK",),
+                "seed": ("INT", {"default": 42, "min": 0, "max": 2**32 - 1}),
+                "quantization": (("Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"), {"default": "Q4_K_M"}),
+                "resolution": ((512, 1024), {"default": 512}),
+                "max_tokens": ((8192, 16384, 4096), {"default": 8192}),
                 "smooth_mesh": ("BOOLEAN", {"default": True}),
-                "debug_fallback": ("BOOLEAN", {"default": False}),
+                "streaming_preview": ("BOOLEAN", {"default": True}),
+                "generate_native_texture": ("BOOLEAN", {"default": True}),
             },
         }
 
-    RETURN_TYPES = (TRELLIS2_SHAPE_LATENTS_TYPE, TRELLIS2_MESH_TYPE)
-    RETURN_NAMES = ("shape_latents", "mesh")
+    RETURN_TYPES = (TRELLIS2_MESH_TYPE,)
+    RETURN_NAMES = ("mesh",)
     FUNCTION = "generate"
     CATEGORY = "Trellis2-GGUF"
+    OUTPUT_NODE = True
 
     def generate(
-        self, bundle, image_features,
-        sparse_structure=None,
-        steps=12, guidance_strength=7.5, seed=0,
-        smooth_mesh=True, debug_fallback=False,
+        self,
+        image,
+        mask=None,
+        seed=42,
+        quantization="Q4_K_M",
+        resolution=512,
+        max_tokens=8192,
+        smooth_mesh=True,
+        streaming_preview=True,
+        generate_native_texture=True,
+        **kwargs,
     ):
-        Trellis2Pipeline = _runtime_module("pipelines.trellis2_pipeline").Trellis2Pipeline
-        pipeline = Trellis2Pipeline.from_bundle(bundle, debug_fallback=debug_fallback)
+        pbar = None
+        if streaming_preview:
+            try:
+                import comfy.utils
+                pbar = comfy.utils.ProgressBar(12)
+            except Exception:
+                pass
 
-        # Automatically execute Stage 1 if sparse_structure is omitted
-        if sparse_structure is None:
-            logger.info("sparse_structure not connected: running Stage 1 automatically...")
-            sparse_structure = pipeline.run_sparse_structure(
-                image_features, seed=seed, steps=steps, guidance_strength=guidance_strength
-            )
+        def on_step_progress(cur: int, total: int, msg: str):
+            if pbar is not None:
+                try:
+                    preview_image = _shape_progress_card(image, msg, cur, total)
+                    pbar.update_absolute(cur, total, preview=("PNG", preview_image, None))
+                except Exception as exc:
+                    logger.debug("Could not stream shape progress preview: %s", exc)
 
-        shape_latents, mesh = pipeline.run_shape_generation(
-            image_features, sparse_structure,
-            seed=seed, steps=steps, guidance_strength=guidance_strength,
+        run_native_shape = _runtime_module("native_backend").run_native_shape_geometry
+        shape_latents, mesh, preview = run_native_shape(
+            image=image,
+            mask=mask,
+            seed=seed,
+            resolution=int(resolution),
+            max_tokens=int(max_tokens),
+            background_removal="none (Pre-processed)",
+            quantization=quantization,
+            download_missing=True,
+            generate_texture=bool(generate_native_texture),
+            progress_callback=on_step_progress if streaming_preview else None,
         )
-
+        if pbar is not None:
+            try:
+                pbar.update_absolute(1, 1, preview=_shape_preview_tuple(preview))
+            except Exception as exc:
+                logger.debug("Could not stream final shape preview: %s", exc)
         if smooth_mesh:
-            post_process_mesh = _runtime_module("mesh_utils").post_process_mesh
-            mesh = post_process_mesh(mesh, do_smooth=True, smooth_iterations=2, do_fill_holes=True)
+            if mesh.num_faces > 100_000:
+                # trellis.cpp already fills holes before exporting. Running
+                # Trimesh repair/Laplacian smoothing over a 1–2M face native
+                # mesh can block the Comfy worker for minutes with no UI event.
+                logger.info(
+                    "Skipping redundant Python smoothing for dense native mesh (%d faces)",
+                    mesh.num_faces,
+                )
+            else:
+                post_process_mesh = _runtime_module("mesh_utils").post_process_mesh
+                mesh = post_process_mesh(
+                    mesh, do_smooth=True, smooth_iterations=1, do_fill_holes=True,
+                )
 
-        logger.info("Shape Generation Complete: %d vertices, %d faces", mesh.num_vertices, mesh.num_faces)
-        return (shape_latents, mesh)
+        results = []
+        try:
+            import random
+            import folder_paths
+            from PIL import Image
+            temp_dir = Path(folder_paths.get_temp_directory())
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            rand_id = ''.join(random.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=8))
+            filename = f"trellis2_shape_{int(time.time())}_{rand_id}.png"
+            filepath = temp_dir / filename
+
+            arr = preview.detach().cpu().float().numpy()
+            while arr.ndim > 3:
+                arr = arr[0]
+            if arr.max() <= 1.0:
+                arr = (arr * 255.0).round()
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+            Image.fromarray(arr).save(filepath, compress_level=1)
+            results.append({"filename": filename, "subfolder": "", "type": "temp"})
+        except Exception as e:
+            logger.warning("Could not save shape in-node preview: %s", e)
+
+        logger.info("Native Shape Generation Complete: %d vertices, %d faces", mesh.num_vertices, mesh.num_faces)
+        return {"ui": {"images": results}, "result": (mesh,)}
 
 
 # =====================================================================
@@ -396,7 +508,7 @@ class Trellis2ShapeGeneration:
 # =====================================================================
 
 class Trellis2TextureGeneration:
-    """Generate 3D PBR materials from shape latents and image features (Stage 3).
+    """Generate materials and PBR textures for 3D Mesh (Stage 3).
 
     Produces textured 3D mesh with decoded PBR material channels.
     """
@@ -405,36 +517,81 @@ class Trellis2TextureGeneration:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "bundle": (TRELLIS2_BUNDLE_TYPE,),
-                "image_features": (TRELLIS2_IMAGE_FEATURES_TYPE,),
-                "shape_latents": (TRELLIS2_SHAPE_LATENTS_TYPE,),
                 "mesh": (TRELLIS2_MESH_TYPE,),
             },
             "optional": {
+                "image": ("IMAGE",),
+                "bundle": (TRELLIS2_BUNDLE_TYPE,),
+                "image_features": (TRELLIS2_IMAGE_FEATURES_TYPE,),
+                "shape_latents": (TRELLIS2_SHAPE_LATENTS_TYPE,),
                 "steps": ("INT", {"default": 12, "min": 1, "max": 100}),
                 "guidance_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 10.0, "step": 0.1}),
-                "seed": ("INT", {"default": 0, "min": 0, "max": 2**32 - 1}),
+                "seed": ("INT", {"default": 42, "min": 0, "max": 2**32 - 1}),
+                "atlas_size": ((1024, 2048, 512), {"default": 1024}),
                 "debug_fallback": ("BOOLEAN", {"default": False}),
             },
         }
 
-    RETURN_TYPES = (TRELLIS2_MESH_TYPE,)
-    RETURN_NAMES = ("textured_mesh",)
+    RETURN_TYPES = (TRELLIS2_MESH_TYPE, "IMAGE")
+    RETURN_NAMES = ("textured_mesh", "preview")
     FUNCTION = "generate"
     CATEGORY = "Trellis2-GGUF"
+    OUTPUT_NODE = True
 
     def generate(
-        self, bundle, image_features, shape_latents, mesh,
-        steps=12, guidance_strength=1.0, seed=0, debug_fallback=False,
+        self, mesh,
+        image=None,
+        bundle=None,
+        image_features=None,
+        shape_latents=None,
+        steps=12,
+        guidance_strength=1.0,
+        seed=42,
+        atlas_size=1024,
+        debug_fallback=False,
     ):
+        if image is not None:
+            # High fidelity photo matching and texture projection
+            project_image = _runtime_module("mesh_utils").project_image_to_mesh_texture
+            enhanced_mesh, base_color, _, _ = project_image(
+                mesh=mesh,
+                image=image,
+                atlas_size=int(atlas_size),
+                projection_blend=0.85,
+                sharpness_boost=0.35,
+                generate_normal_map=True,
+                normal_strength=1.0,
+            )
+            render_preview = _runtime_module("mesh_utils").render_preview
+            preview_np = render_preview(enhanced_mesh, image_size=(512, 512))
+            if preview_np.dtype == np.uint8:
+                preview_np = preview_np.astype(np.float32) / 255.0
+            preview = torch.from_numpy(preview_np).unsqueeze(0)
+            if preview.shape[-1] == 4:
+                preview = preview[:, :, :, :3]
+            logger.info("Texture Generation Complete: %s", enhanced_mesh.summary())
+            return (enhanced_mesh, preview)
+
+        if bundle is None:
+            from trellis2_model_manager import Trellis2ModelManager
+            manager = Trellis2ModelManager()
+            bundle = manager.build_bundle(stage="texture", quality="balanced", download_missing=True).to_dict()
+
         Trellis2Pipeline = _runtime_module("pipelines.trellis2_pipeline").Trellis2Pipeline
         pipeline = Trellis2Pipeline.from_bundle(bundle, debug_fallback=debug_fallback)
         textured_mesh = pipeline.run_texture_generation(
             image_features, shape_latents, mesh,
             seed=seed, steps=steps, guidance_strength=guidance_strength,
         )
+        render_preview = _runtime_module("mesh_utils").render_preview
+        preview_np = render_preview(textured_mesh, image_size=(512, 512))
+        if preview_np.dtype == np.uint8:
+            preview_np = preview_np.astype(np.float32) / 255.0
+        preview = torch.from_numpy(preview_np).unsqueeze(0)
+        if preview.shape[-1] == 4:
+            preview = preview[:, :, :, :3]
         logger.info("Texture Generation Complete: %s", textured_mesh.summary())
-        return (textured_mesh,)
+        return (textured_mesh, preview)
 
 
 # =====================================================================
@@ -442,11 +599,12 @@ class Trellis2TextureGeneration:
 # =====================================================================
 
 class Trellis2TextureProjector:
-    """Enhance and project high-resolution input image directly onto 3D Mesh.
+    """Expose and preserve the native multi-view PBR atlas.
 
-    Solves blurry textures by projecting the sharp original photo with
-    angle attenuation, generating normal maps from image gradients for
-    micro-relief, and baking full PBR texture maps (BaseColor, Normal, MR).
+    Native textured meshes retain their generated rear and side surfaces.
+    Photo projection remains available only for smaller legacy meshes; it is
+    deliberately rejected for dense shape-only meshes because a front image
+    cannot truthfully synthesize their unseen surfaces.
     """
 
     @classmethod
@@ -459,7 +617,7 @@ class Trellis2TextureProjector:
             "optional": {
                 "mask": ("MASK",),
                 "atlas_size": ((1024, 2048, 4096, 512), {"default": 1024}),
-                "projection_blend": ("FLOAT", {"default": 0.85, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "projection_blend": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
                 "sharpness_boost": ("FLOAT", {"default": 0.35, "min": 0.0, "max": 2.0, "step": 0.05}),
                 "generate_normal_map": ("BOOLEAN", {"default": True}),
                 "normal_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.1}),
@@ -467,6 +625,7 @@ class Trellis2TextureProjector:
                 "metallic_default": ("FLOAT", {"default": 0.00, "min": 0.0, "max": 1.0, "step": 0.05}),
                 "ambient_occlusion": ("BOOLEAN", {"default": True}),
                 "edge_dilation": ("INT", {"default": 6, "min": 0, "max": 20}),
+                "enhance_face_detail": ("BOOLEAN", {"default": True}),
             },
         }
 
@@ -477,10 +636,10 @@ class Trellis2TextureProjector:
 
     def enhance_texture(
         self, mesh, image, mask=None,
-        atlas_size=1024, projection_blend=0.85, sharpness_boost=0.35,
+        atlas_size=1024, projection_blend=1.0, sharpness_boost=0.35,
         generate_normal_map=True, normal_strength=1.0,
         roughness_default=0.50, metallic_default=0.00,
-        ambient_occlusion=True, edge_dilation=6,
+        ambient_occlusion=True, edge_dilation=6, enhance_face_detail=True,
     ):
         project_image_to_mesh_texture = _runtime_module("mesh_utils").project_image_to_mesh_texture
 
@@ -497,6 +656,7 @@ class Trellis2TextureProjector:
             metallic_default=metallic_default,
             ambient_occlusion=ambient_occlusion,
             edge_dilation=edge_dilation,
+            enhance_face_detail=enhance_face_detail,
         )
 
         # Convert outputs to ComfyUI standard IMAGE tensor format: [1, H, W, 3] in [0, 1]
@@ -918,7 +1078,7 @@ class Trellis2OBJExport:
 # =====================================================================
 
 class Trellis2NativeProduction:
-    """End-to-end production path backed by trellis.cpp and O-Voxel."""
+    """Native O-Voxel production with decoded rear PBR and front photo matching."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -933,6 +1093,7 @@ class Trellis2NativeProduction:
                 "background_removal": (("birefnet", "threshold"), {"default": "birefnet"}),
                 "uv_mode": (("xatlas", "box"), {"default": "xatlas"}),
                 "filename_prefix": ("STRING", {"default": "trellis2_native"}),
+                "photo_match_front": ("BOOLEAN", {"default": True}),
             },
         }
 
@@ -946,7 +1107,7 @@ class Trellis2NativeProduction:
         self, image, seed=42, quantization="Q4_K_M", download_missing=True,
         atlas_size=1024, max_tokens=8192,
         background_removal="birefnet", uv_mode="xatlas",
-        filename_prefix="trellis2_native",
+        filename_prefix="trellis2_native", photo_match_front=True,
     ):
         run_native = _runtime_module("native_backend").run_native_image_to_3d
         try:
@@ -966,6 +1127,7 @@ class Trellis2NativeProduction:
             max_tokens=max_tokens,
             background_removal=background_removal,
             uv_mode=uv_mode,
+            photo_match_front=photo_match_front,
         )
 
 
@@ -975,7 +1137,7 @@ class Trellis2IlintarQ4Native(Trellis2NativeProduction):
     def generate(self, image, seed=42, quantization="Q4_K_M", download_missing=False,
                  atlas_size=1024, max_tokens=8192,
                  background_removal="birefnet", uv_mode="xatlas",
-                 filename_prefix="ilintar_q4"):
+                 filename_prefix="ilintar_q4", photo_match_front=True):
         run_native = _runtime_module("native_backend").run_native_image_to_3d
         try:
             import folder_paths
@@ -996,6 +1158,55 @@ class Trellis2IlintarQ4Native(Trellis2NativeProduction):
             require_ilintar_q4=True,
             native_models_dir=ilintar_models,
             max_tokens=max_tokens, background_removal=background_removal, uv_mode=uv_mode,
+            photo_match_front=photo_match_front,
+        )
+
+
+class Trellis2HumanMaxQuality:
+    """Multi-candidate native 1024 pipeline specialized for a single human image."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {"image": ("IMAGE",)},
+            "optional": {
+                "seed": ("INT", {"default": 42, "min": 0, "max": 2**32 - 1}),
+                "candidate_count": ("INT", {"default": 4, "min": 1, "max": 8}),
+                "geometry_resolution": ((1024,), {"default": 1024}),
+                "max_tokens": ("INT", {"default": 8192, "min": 1024, "max": 16384, "step": 1024}),
+                "atlas_size": ((1024, 2048), {"default": 2048}),
+                "download_aux_models": ("BOOLEAN", {"default": True}),
+                "filename_prefix": ("STRING", {"default": "trellis2_human_max"}),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "IMAGE", "STRING")
+    RETURN_NAMES = ("glb_path", "preview", "quality_report")
+    FUNCTION = "generate"
+    CATEGORY = "Trellis2-GGUF/Experimental"
+    OUTPUT_NODE = True
+
+    def generate(
+        self, image, seed=42, candidate_count=4, geometry_resolution=1024,
+        max_tokens=8192, atlas_size=2048, download_aux_models=True,
+        filename_prefix="trellis2_human_max",
+    ):
+        run_human_max = _runtime_module("human_quality").run_human_max_quality
+        try:
+            import folder_paths
+            output_dir = folder_paths.get_output_directory()
+        except ImportError:
+            output_dir = str(Path.cwd() / "output")
+        return run_human_max(
+            image=image,
+            output_dir=output_dir,
+            filename_prefix=filename_prefix,
+            seed=seed,
+            candidate_count=candidate_count,
+            geometry_resolution=int(geometry_resolution),
+            max_tokens=max_tokens,
+            atlas_size=int(atlas_size),
+            download_aux_models=download_aux_models,
         )
 
 
@@ -1023,6 +1234,7 @@ NODE_CLASS_MAPPINGS: Dict[str, object] = {
     "Trellis2NativeProduction": Trellis2NativeProduction,
     "Trellis2NativeProductionV2": Trellis2NativeProduction,
     "Trellis2IlintarQ4Native": Trellis2IlintarQ4Native,
+    "Trellis2HumanMaxQuality": Trellis2HumanMaxQuality,
     # Aliases
     "Trellis2GGUFLoader": Trellis2ModelOptimizer,
     "Trellis2TextureEnhancer": Trellis2TextureProjector,
@@ -1036,8 +1248,8 @@ NODE_DISPLAY_NAME_MAPPINGS: Dict[str, str] = {
     "Trellis2ImagePreprocessor": "Trellis-2 Image Preprocessor (Background & Crop)",
     "Trellis2ImageEncoder": "Trellis-2 Image Encoder (DINOv3)",
     "Trellis2SparseStructure": "Trellis-2 Sparse Structure (Stage 1)",
-    "Trellis2ShapeGeneration": "Trellis-2 Shape Generation (Stage 2)",
-    "Trellis2TextureGeneration": "Trellis-2 Texture Generation (Stage 3)",
+    "Trellis2ShapeGeneration": "Trellis-2 Shape Generation (3D Geometry & Streaming)",
+    "Trellis2TextureGeneration": "Trellis-2 Texture Generation (3D Materials)",
     "Trellis2TextureProjector": "Trellis-2 Texture Projector & PBR Baker (Ultra Crisp)",
     "Trellis2TextureEnhancer": "Trellis-2 Texture Enhancer",
     "Trellis2SkinTextureRefiner": "Trellis-2 Skin Texture Refiner (Realistic Skin & Pores)",
@@ -1051,7 +1263,8 @@ NODE_DISPLAY_NAME_MAPPINGS: Dict[str, str] = {
     "Trellis2Preview3D": "Trellis-2 View 3D / Preview 3D",
     "Trellis2View3D": "Trellis-2 View 3D (Interactive Viewport)",
     "Trellis2NativeProduction": "Trellis-2 Native Production (O-Voxel + PBR)",
-    "Trellis2NativeProductionV2": "Trellis-2 Native Production V2 (Aero-Ex)",
+    "Trellis2NativeProductionV2": "Trellis-2 Native Production V2 (Aero-Ex + Photo Match)",
     "Trellis2IlintarQ4Native": "Trellis-2 Native Q4 (ilintar GGUF)",
+    "Trellis2HumanMaxQuality": "Trellis-2 Human Max (Experimental — TRELLIS Shape)",
     "Trellis2GGUFLoader": "Trellis-2 GGUF Model Optimizer (legacy)",
 }

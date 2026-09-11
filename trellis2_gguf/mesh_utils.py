@@ -78,6 +78,53 @@ class Trellis2Mesh:
         return ", ".join(parts)
 
 
+def load_trellis2_mesh_from_glb(glb_path: str | Path) -> Trellis2Mesh:
+    """Load a GLB file into a Trellis2Mesh container preserving geometry and textures."""
+    import trimesh
+    from PIL import Image
+
+    loaded = trimesh.load(str(glb_path), force="scene")
+    geometries = list(loaded.geometry.values())
+    if not geometries:
+        raise RuntimeError(f"GLB contains no geometry: {glb_path}")
+    merged = trimesh.util.concatenate(geometries)
+    vertices = np.asarray(merged.vertices, dtype=np.float32)
+    faces = np.asarray(merged.faces, dtype=np.int32)
+    normals = np.asarray(merged.vertex_normals, dtype=np.float32) if hasattr(merged, "vertex_normals") else None
+
+    uv_coords = None
+    texture_map = None
+    metallic_roughness_map = None
+    normal_map = None
+
+    visual = getattr(merged, "visual", None)
+    if visual is not None:
+        if hasattr(visual, "uv") and visual.uv is not None:
+            uv_coords = np.asarray(visual.uv, dtype=np.float32)
+        material = getattr(visual, "material", None)
+        if material is not None:
+            base_tex = getattr(material, "baseColorTexture", None)
+            if base_tex is not None:
+                texture_map = np.asarray(base_tex.convert("RGBA"), dtype=np.uint8)
+            mr_tex = getattr(material, "metallicRoughnessTexture", None)
+            if mr_tex is not None:
+                metallic_roughness_map = np.asarray(mr_tex.convert("RGBA"), dtype=np.uint8)
+            n_tex = getattr(material, "normalTexture", None)
+            if n_tex is not None:
+                normal_map = np.asarray(n_tex.convert("RGBA"), dtype=np.uint8)
+
+    return Trellis2Mesh(
+        vertices=vertices,
+        faces=faces,
+        vertex_normals=normals,
+        uv_coords=uv_coords,
+        texture_map=texture_map,
+        metallic_roughness_map=metallic_roughness_map,
+        normal_map=normal_map,
+        runtime_metadata={"source_glb": str(glb_path)},
+    )
+
+
 # ---------------------------------------------------------------------------
 # Mesh extraction from voxels
 # ---------------------------------------------------------------------------
@@ -338,6 +385,11 @@ def post_process_mesh(
         raise RuntimeError(
             f"Cannot post-process degenerate mesh (V={mesh.num_vertices}, F={mesh.num_faces})"
         )
+    if not np.isfinite(mesh.vertices).all():
+        invalid = int((~np.isfinite(mesh.vertices)).sum())
+        raise FloatingPointError(
+            f"Cannot post-process mesh with {invalid} non-finite vertex coordinates"
+        )
 
     # Convert to trimesh
     tm = trimesh.Trimesh(
@@ -352,10 +404,24 @@ def post_process_mesh(
 
     if do_smooth and smooth_iterations > 0:
         try:
-            # Laplacian smoothing
-            trimesh.smoothing.filter_laplacian(tm, iterations=smooth_iterations)
+            # trimesh enables signed-volume preservation by default.  Shape
+            # decoder meshes are commonly open/non-watertight, so their signed
+            # volume can be zero or change sign during smoothing.  The default
+            # fractional volume correction then turns every vertex into NaN.
+            # Do not apply that correction to these meshes.
+            trimesh.smoothing.filter_laplacian(
+                tm,
+                iterations=smooth_iterations,
+                volume_constraint=False,
+            )
         except Exception as e:
             raise RuntimeError(f"Mesh smoothing failed: {e}") from e
+
+        if not np.isfinite(tm.vertices).all():
+            invalid = int((~np.isfinite(tm.vertices)).sum())
+            raise FloatingPointError(
+                f"Mesh smoothing produced {invalid} non-finite vertex coordinates"
+            )
 
     if do_remesh and target_faces is not None:
         try:
@@ -424,6 +490,7 @@ def smart_unwrap_uv(
     normals = mesh.vertex_normals
     if normals is None or len(normals) != len(verts):
         # Compute vertex normals from faces
+        import trimesh
         tm_temp = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
         normals = np.asarray(tm_temp.vertex_normals, dtype=np.float32)
 
@@ -497,12 +564,326 @@ def unwrap_uv(mesh: Trellis2Mesh) -> Trellis2Mesh:
     return smart_unwrap_uv(mesh, atlas_size=1024, method="smart_project")
 
 
+def _project_dense_shape_planar(
+    mesh: Trellis2Mesh,
+    img_rgb: np.ndarray,
+    mask_np: np.ndarray,
+    atlas_size: int,
+    generate_normal_map: bool,
+    normal_strength: float,
+    roughness_default: float,
+    metallic_default: float,
+    ambient_occlusion: bool,
+) -> Tuple[Trellis2Mesh, np.ndarray, np.ndarray, np.ndarray]:
+    """Texture a dense shape-only mesh without changing its geometry/topology.
+
+    Native box UVs can cross chart boundaries within a face. On a million-face
+    mesh those faces span and overwrite large portions of the atlas. A single
+    source photograph is better represented by a deterministic front-planar
+    UV map; unseen surfaces reuse the nearest photographed texel rather than a
+    fabricated gray material.
+    """
+    import cv2
+    from scipy.ndimage import distance_transform_edt
+
+    vertices = np.asarray(mesh.vertices, dtype=np.float32)
+    faces = np.asarray(mesh.faces, dtype=np.int32)
+    normals = mesh.vertex_normals
+    if normals is None or len(normals) != len(vertices):
+        import trimesh
+        native = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+        normals = np.asarray(native.vertex_normals, dtype=np.float32)
+    else:
+        normals = np.asarray(normals, dtype=np.float32)
+
+    foreground = np.argwhere(mask_np > 0.05)
+    if not len(foreground):
+        raise ValueError("Texture projection mask contains no foreground")
+    fg_y0, fg_x0 = foreground.min(axis=0)
+    fg_y1, fg_x1 = foreground.max(axis=0)
+    vx0, vy0 = vertices[:, :2].min(axis=0)
+    vx1, vy1 = vertices[:, :2].max(axis=0)
+    sx = fg_x0 + (vertices[:, 0] - vx0) / max(float(vx1 - vx0), 1e-8) * (fg_x1 - fg_x0)
+    sy = fg_y1 - (vertices[:, 1] - vy0) / max(float(vy1 - vy0), 1e-8) * (fg_y1 - fg_y0)
+    img_h, img_w = img_rgb.shape[:2]
+    sx = np.clip(sx, 0, img_w - 1)
+    sy = np.clip(sy, 0, img_h - 1)
+    uvs = np.stack(
+        (sx / max(img_w - 1, 1), 1.0 - sy / max(img_h - 1, 1)), axis=-1,
+    ).astype(np.float32)
+
+    extended = img_rgb
+    foreground_mask = mask_np > 0.05
+    if not foreground_mask.all():
+        _, nearest = distance_transform_edt(~foreground_mask, return_indices=True)
+        extended = img_rgb[nearest[0], nearest[1]]
+    base_rgb = cv2.resize(
+        extended, (atlas_size, atlas_size), interpolation=cv2.INTER_LANCZOS4,
+    )
+    base_color = np.dstack(
+        (np.clip(base_rgb, 0.0, 1.0), np.ones((atlas_size, atlas_size), np.float32)),
+    ).astype(np.float32)
+
+    if generate_normal_map:
+        gray = cv2.cvtColor((extended * 255).astype(np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+        grad_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        grad_y = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        nx, ny = -grad_x * (0.08 * normal_strength), -grad_y * (0.08 * normal_strength)
+        nz = np.ones_like(nx)
+        length = np.sqrt(nx * nx + ny * ny + nz * nz) + 1e-6
+        source_normal = np.stack(
+            ((nx / length + 1) * 0.5, (ny / length + 1) * 0.5, (nz / length + 1) * 0.5),
+            axis=-1,
+        )
+        normal_map = cv2.resize(
+            source_normal, (atlas_size, atlas_size), interpolation=cv2.INTER_LINEAR,
+        ).astype(np.float32)
+    else:
+        normal_map = np.full((atlas_size, atlas_size, 3), [0.5, 0.5, 1.0], np.float32)
+
+    mr_map = np.zeros((atlas_size, atlas_size, 3), dtype=np.float32)
+    mr_map[..., 0] = 1.0
+    mr_map[..., 1] = np.clip(roughness_default, 0.04, 1.0)
+    mr_map[..., 2] = np.clip(metallic_default, 0.0, 1.0)
+    if ambient_occlusion:
+        gray_atlas = cv2.cvtColor(
+            (base_color[..., :3] * 255).astype(np.uint8), cv2.COLOR_RGB2GRAY,
+        ).astype(np.float32) / 255.0
+        mr_map[..., 0] = np.clip(0.65 + 0.35 * gray_atlas, 0.5, 1.0)
+
+    vertex_colors = img_rgb[np.rint(sy).astype(np.int32), np.rint(sx).astype(np.int32)]
+    enhanced = Trellis2Mesh(
+        vertices=vertices.copy(),
+        faces=faces.copy(),
+        vertex_normals=normals.copy(),
+        vertex_colors=vertex_colors.astype(np.float32),
+        uv_coords=uvs,
+        texture_map=base_color,
+        metallic_roughness_map=mr_map,
+        normal_map=normal_map,
+        runtime_metadata=dict(mesh.runtime_metadata, **{
+            "texture_enhanced": True,
+            "texture_projection": "front_planar_dense",
+            "atlas_size": atlas_size,
+        }),
+    )
+    if not np.array_equal(enhanced.vertices, vertices) or not np.array_equal(enhanced.faces, faces):
+        raise RuntimeError("Dense texture projection changed mesh geometry/topology")
+    return enhanced, base_color, normal_map, mr_map
+
+
+def _preserve_native_pbr_atlas(
+    mesh: Trellis2Mesh,
+    atlas_size: int,
+) -> Tuple[Trellis2Mesh, np.ndarray, np.ndarray, np.ndarray]:
+    """Return a native generated atlas without replacing its unseen surfaces.
+
+    The texture flow has already inferred back and side appearance. Re-projecting
+    the input photograph into the same UV set destroys those generated texels,
+    while front-planar UVs make the rear sample the front of the body. This path
+    only normalizes/resizes the existing maps and leaves geometry and UVs intact.
+    """
+    import cv2
+
+    uv = np.asarray(mesh.uv_coords, dtype=np.float32)
+    if uv.shape != (mesh.num_vertices, 2) or not np.isfinite(uv).all():
+        raise ValueError("Native textured mesh has invalid UV coordinates")
+
+    def normalized_map(value, channels, interpolation):
+        array = np.asarray(value)
+        if array.dtype == np.uint8 or (array.size and float(array.max()) > 1.0):
+            array = array.astype(np.float32) / 255.0
+        else:
+            array = array.astype(np.float32)
+        array = np.clip(array[..., :channels], 0.0, 1.0)
+        if array.shape[:2] != (atlas_size, atlas_size):
+            array = cv2.resize(array, (atlas_size, atlas_size), interpolation=interpolation)
+        return array.astype(np.float32)
+
+    base_rgb = normalized_map(mesh.texture_map, 3, cv2.INTER_LANCZOS4)
+    base_color = np.dstack((base_rgb, np.ones(base_rgb.shape[:2], np.float32)))
+    if mesh.metallic_roughness_map is not None:
+        mr_map = normalized_map(mesh.metallic_roughness_map, 3, cv2.INTER_LINEAR)
+    else:
+        mr_map = np.zeros((atlas_size, atlas_size, 3), np.float32)
+        mr_map[..., 0] = 1.0
+        mr_map[..., 1] = 0.5
+    if mesh.normal_map is not None:
+        normal_map = normalized_map(mesh.normal_map, 3, cv2.INTER_LINEAR)
+    else:
+        # Do not manufacture a tangent-space normal from the front photograph:
+        # that would repeat facial/torso relief on the rear just like albedo.
+        normal_map = np.full((atlas_size, atlas_size, 3), [0.5, 0.5, 1.0], np.float32)
+
+    px = np.clip(np.rint(uv[:, 0] * (atlas_size - 1)).astype(np.int64), 0, atlas_size - 1)
+    py = np.clip(np.rint((1.0 - uv[:, 1]) * (atlas_size - 1)).astype(np.int64), 0, atlas_size - 1)
+    enhanced = Trellis2Mesh(
+        vertices=np.asarray(mesh.vertices).copy(),
+        faces=np.asarray(mesh.faces).copy(),
+        vertex_normals=None if mesh.vertex_normals is None else np.asarray(mesh.vertex_normals).copy(),
+        vertex_colors=base_rgb[py, px],
+        uv_coords=uv.copy(),
+        texture_map=base_color,
+        metallic_roughness_map=mr_map,
+        normal_map=normal_map,
+        runtime_metadata=dict(mesh.runtime_metadata, **{
+            "texture_enhanced": True,
+            "texture_projection": "native_generated_pbr",
+            "atlas_size": atlas_size,
+            "unseen_surfaces": "native_texture_flow",
+        }),
+    )
+    return enhanced, base_color, normal_map, mr_map
+
+
+def _refine_visible_face_texture(
+    mesh: Trellis2Mesh,
+    img_rgb: np.ndarray,
+    mask_np: np.ndarray,
+    atlas_size: int,
+    strength: float,
+) -> Tuple[Trellis2Mesh, np.ndarray, np.ndarray, np.ndarray]:
+    """Reproject only the camera-visible face into the native xatlas material.
+
+    Rays are cast from source pixels onto the first mesh surface. MediaPipe
+    limits accepted pixels to the detected face rectangle, so eyes, nose and
+    lips gain source detail while rear/side UV texels remain byte-identical.
+    """
+    import cv2
+    import trimesh
+    from scipy.ndimage import distance_transform_edt
+    from .human_quality import (
+        _ray_hits,
+        delight_base_color,
+        ensure_mediapipe_assets,
+        extract_human_landmarks,
+    )
+
+    native, base, normal_map, mr_map = _preserve_native_pbr_atlas(mesh, atlas_size)
+    if strength <= 0.0:
+        return native, base, normal_map, mr_map
+
+    try:
+        import folder_paths
+        assets_root = Path(folder_paths.models_dir) / "trellis2-quality" / "mediapipe"
+    except ImportError:
+        assets_root = Path(__file__).resolve().parents[1] / "models" / "trellis2-quality" / "mediapipe"
+    assets = ensure_mediapipe_assets(assets_root, download_missing=False)
+    landmarks = extract_human_landmarks(
+        np.rint(np.clip(img_rgb, 0.0, 1.0) * 255.0).astype(np.uint8), assets,
+    )
+    face_x0, face_y0, face_x1, face_y1 = landmarks["face_bbox"]
+
+    geometry = trimesh.Trimesh(
+        vertices=np.asarray(native.vertices),
+        faces=np.asarray(native.faces),
+        vertex_normals=native.vertex_normals,
+        process=False,
+        validate=False,
+    )
+    ray_mask = np.asarray(mask_np > 0.05, dtype=bool)
+    hit_y, hit_x, hit_faces, locations = _ray_hits(geometry, ray_mask)
+    if not len(hit_faces):
+        raise RuntimeError("Face detail baker found no visible mesh surface")
+
+    height_px, width_px = img_rgb.shape[:2]
+    face_hit = (
+        (hit_x >= face_x0 * width_px) & (hit_x <= face_x1 * width_px)
+        & (hit_y >= face_y0 * height_px) & (hit_y <= face_y1 * height_px)
+    )
+    triangles = np.asarray(geometry.vertices)[np.asarray(geometry.faces)[hit_faces]]
+    barycentric = trimesh.triangles.points_to_barycentric(triangles, locations)
+    hit_uv = (
+        np.asarray(native.uv_coords)[np.asarray(geometry.faces)[hit_faces]]
+        * barycentric[..., None]
+    ).sum(axis=1)
+    orientation = np.clip(np.asarray(geometry.face_normals)[hit_faces, 2], 0.0, 1.0)
+    # Eye sockets, nostrils and lip folds are often grazing surfaces. They are
+    # still first-hit face pixels and must not be rejected for low normal Z.
+    orientation[face_hit] = np.maximum(orientation[face_hit], 0.72)
+    inside = distance_transform_edt(ray_mask)
+    boundary = np.clip(inside[hit_y, hit_x] / 8.0, 0.0, 1.0)
+    confidence = orientation * boundary
+    accepted = face_hit & (confidence > 0.08)
+    if int(accepted.sum()) < 64:
+        raise RuntimeError("Face detail baker found too few reliable face pixels")
+    hit_y = hit_y[accepted]
+    hit_x = hit_x[accepted]
+    hit_uv = hit_uv[accepted]
+    confidence = confidence[accepted]
+
+    atlas_h, atlas_w = base.shape[:2]
+    tx = np.clip(np.rint(hit_uv[:, 0] * (atlas_w - 1)).astype(np.int64), 0, atlas_w - 1)
+    ty = np.clip(np.rint((1.0 - hit_uv[:, 1]) * (atlas_h - 1)).astype(np.int64), 0, atlas_h - 1)
+    flat = ty * atlas_w + tx
+    source = delight_base_color(img_rgb, ray_mask.astype(np.float32))
+    native_samples = base[ty, tx, :3]
+    source_samples = source[hit_y, hit_x]
+    source_mae_before = float(np.mean(np.abs(native_samples - source_samples)))
+    target = np.clip(
+        native_samples * (1.0 - strength)
+        + source_samples * strength,
+        0.0, 1.0,
+    )
+    weights = np.clip(confidence * 1.35, 0.0, 1.0)
+    sum_weight = np.zeros(atlas_h * atlas_w, np.float32)
+    sum_rgb = np.zeros((atlas_h * atlas_w, 3), np.float32)
+    np.add.at(sum_weight, flat, weights)
+    for channel in range(3):
+        np.add.at(sum_rgb[:, channel], flat, target[:, channel] * weights)
+    observed = sum_weight > 1e-6
+    averaged = sum_rgb[observed] / sum_weight[observed, None]
+    blend = np.clip(sum_weight[observed], 0.0, 1.0)[:, None]
+    base_flat = base.reshape(-1, 4)
+    base_flat[observed, :3] = (
+        base_flat[observed, :3] * (1.0 - blend) + averaged * blend
+    )
+    mr_flat = mr_map.reshape(-1, 3)
+    mr_flat[observed, 1] = 0.62
+    mr_flat[observed, 2] = 0.0
+
+    # Fill tiny sampling holes, constrained to the same native UV island.
+    uv_points = np.rint(np.stack((
+        np.clip(np.asarray(native.uv_coords)[:, 0], 0, 1) * (atlas_w - 1),
+        (1.0 - np.clip(np.asarray(native.uv_coords)[:, 1], 0, 1)) * (atlas_h - 1),
+    ), axis=-1)[np.asarray(native.faces)]).astype(np.int32)
+    coverage = np.zeros((atlas_h, atlas_w), np.uint8)
+    for start in range(0, len(uv_points), 50_000):
+        cv2.fillPoly(coverage, uv_points[start:start + 50_000], 1)
+    _, island_labels = cv2.connectedComponents(coverage, connectivity=8)
+    observed_2d = observed.reshape(atlas_h, atlas_w)
+    distance, nearest = distance_transform_edt(~observed_2d, return_indices=True)
+    nearest_y, nearest_x = nearest
+    same_island = island_labels == island_labels[nearest_y, nearest_x]
+    dilated = coverage.astype(bool) & ~observed_2d & (distance <= 2.0) & same_island
+    base[dilated] = base[nearest_y[dilated], nearest_x[dilated]]
+    mr_map[dilated] = mr_map[nearest_y[dilated], nearest_x[dilated]]
+    source_mae_after = float(np.mean(np.abs(base[ty, tx, :3] - source_samples)))
+
+    uv = np.asarray(native.uv_coords)
+    px = np.clip(np.rint(uv[:, 0] * (atlas_w - 1)).astype(np.int64), 0, atlas_w - 1)
+    py = np.clip(np.rint((1.0 - uv[:, 1]) * (atlas_h - 1)).astype(np.int64), 0, atlas_h - 1)
+    native.texture_map = base
+    native.metallic_roughness_map = mr_map
+    native.vertex_colors = base[py, px, :3]
+    native.runtime_metadata.update({
+        "face_detail_projection": "first_hit_mediapipe",
+        "face_detail_strength": float(strength),
+        "face_observed_texels": int(observed.sum()),
+        "face_dilated_texels": int(dilated.sum()),
+        "face_source_mae_before": source_mae_before,
+        "face_source_mae_after": source_mae_after,
+        "rear_texture_preserved": True,
+    })
+    return native, base, normal_map, mr_map
+
+
 def project_image_to_mesh_texture(
     mesh: Trellis2Mesh,
     image: np.ndarray | torch.Tensor,
     mask: Optional[np.ndarray | torch.Tensor] = None,
     atlas_size: int = 1024,
-    projection_blend: float = 0.85,
+    projection_blend: float = 1.0,
     sharpness_boost: float = 0.35,
     generate_normal_map: bool = True,
     normal_strength: float = 1.0,
@@ -510,6 +891,7 @@ def project_image_to_mesh_texture(
     metallic_default: float = 0.0,
     ambient_occlusion: bool = True,
     edge_dilation: int = 6,
+    enhance_face_detail: bool = True,
 ) -> Tuple[Trellis2Mesh, np.ndarray, np.ndarray, np.ndarray]:
     """High-Fidelity Photo-Matched Texture Projector & PBR Baker.
 
@@ -521,6 +903,15 @@ def project_image_to_mesh_texture(
     Returns:
         (enhanced_mesh, base_color_map, normal_map, metallic_roughness_map)
     """
+    vertices = np.asarray(mesh.vertices)
+    if not np.isfinite(vertices).all():
+        invalid = int((~np.isfinite(vertices)).sum())
+        raise FloatingPointError(
+            "Texture projection received invalid mesh geometry "
+            f"({invalid} non-finite vertex coordinates); regenerate the mesh "
+            "with fixed smoothing before projecting a texture"
+        )
+
     import cv2
     from scipy.ndimage import distance_transform_edt
 
@@ -566,25 +957,87 @@ def project_image_to_mesh_texture(
         img_sharp = cv2.addWeighted(img_rgb, 1.0 + sharpness_boost, blurred, -sharpness_boost, 0)
         img_rgb = np.clip(img_sharp, 0.0, 1.0)
 
+    # A native atlas contains the model-generated rear/side appearance. Keep it
+    # authoritative: applying the front photograph over these UV islands either
+    # erases the rear or repeats the front on the back.
+    if mesh.has_texture:
+        if enhance_face_detail:
+            try:
+                return _refine_visible_face_texture(
+                    mesh, img_rgb, mask_np, int(atlas_size),
+                    float(np.clip(projection_blend, 0.0, 1.0)),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Face-only detail projection unavailable; preserving native atlas: %s", exc,
+                )
+        return _preserve_native_pbr_atlas(mesh, int(atlas_size))
+
+    # Dense shape-only output has no information from which a correct rear
+    # texture can be recovered. The previous front-planar fallback produced a
+    # duplicated face/torso on the back, so fail with an actionable message
+    # instead of silently producing a grotesque model.
+    if mesh.num_faces > 100_000 and mesh.texture_map is None:
+        raise RuntimeError(
+            "Dense mesh has no native generated texture atlas. Re-run "
+            "'Trellis-2 Shape Generation' with generate_native_texture enabled; "
+            "a single front photograph cannot generate a correct rear texture."
+        )
+
     # 3. Ensure Mesh has high-quality UV coordinates
+    # UV unwrap is not allowed to mutate geometry.  A few malformed/native GLBs
+    # have triggered an xatlas/trimesh path which returned valid UVs alongside
+    # non-finite vertex coordinates.  Keep the validated input positions and
+    # restore them when the unwrap result has the same topology.  This avoids a
+    # late, opaque ``cannot convert float NaN to integer`` in the projector.
+    validated_vertices = np.asarray(vertices, dtype=np.float32).copy()
     mesh = unwrap_uv(mesh)
-    verts = mesh.vertices
+    verts = np.asarray(mesh.vertices, dtype=np.float32)
+    if not np.isfinite(verts).all():
+        if verts.shape != validated_vertices.shape:
+            invalid = int((~np.isfinite(verts)).sum())
+            raise FloatingPointError(
+                "UV unwrap returned invalid geometry and changed the vertex layout "
+                f"({invalid} non-finite coordinates); regenerate the mesh"
+            )
+        logger.warning("UV unwrap returned non-finite vertices; restoring validated geometry")
+        mesh.vertices = validated_vertices.copy()
+        verts = validated_vertices
+    if len(verts) == 0:
+        raise ValueError("Texture projection received an empty mesh after UV unwrap")
     faces = mesh.faces
     normals = mesh.vertex_normals
-    if normals is None:
+    if normals is None or not np.isfinite(np.asarray(normals)).all():
+        import trimesh
         tm_temp = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
         normals = np.asarray(tm_temp.vertex_normals, dtype=np.float32)
     uvs = mesh.uv_coords
+    if uvs is None or not np.isfinite(np.asarray(uvs)).all():
+        raise FloatingPointError("UV unwrap returned missing or non-finite UV coordinates")
 
     # 4. Rasterize high-resolution BaseColor UV Atlas
     base_color = np.zeros((atlas_size, atlas_size, 4), dtype=np.float32)
     tex_weight = np.zeros((atlas_size, atlas_size), dtype=np.float32)
 
-    # Front camera canonical projection:
-    # Mesh is in [-1, 1]^3. Looking at front from +Z or front projection
-    # Screen projection: X -> screen_x, Y -> screen_y
-    v_sx = np.clip(((verts[:, 0] + 1.0) * 0.5 * (img_w - 1)), 0, img_w - 1)
-    v_sy = np.clip(((1.0 - (verts[:, 1] + 1.0) * 0.5) * (img_h - 1)), 0, img_h - 1)
+    # Fit the mesh silhouette to the actual foreground bounds.  The old
+    # projection assumed every decoder emitted a [-1, 1]^3 mesh and therefore
+    # sampled only the centre of the photograph for native meshes (whose
+    # canonical height is ~1.0).  This bbox-to-bbox orthographic mapping is
+    # scale-independent and keeps the face, torso, hands, and feet aligned.
+    foreground = np.argwhere(mask_np > 0.05)
+    if len(foreground):
+        fg_y0, fg_x0 = foreground.min(axis=0)
+        fg_y1, fg_x1 = foreground.max(axis=0)
+    else:
+        fg_x0, fg_y0, fg_x1, fg_y1 = 0, 0, img_w - 1, img_h - 1
+    vx0, vy0 = verts[:, :2].min(axis=0)
+    vx1, vy1 = verts[:, :2].max(axis=0)
+    vx_span = max(float(vx1 - vx0), 1e-8)
+    vy_span = max(float(vy1 - vy0), 1e-8)
+    v_sx = fg_x0 + (verts[:, 0] - vx0) / vx_span * (fg_x1 - fg_x0)
+    v_sy = fg_y1 - (verts[:, 1] - vy0) / vy_span * (fg_y1 - fg_y0)
+    v_sx = np.clip(v_sx, 0, img_w - 1)
+    v_sy = np.clip(v_sy, 0, img_h - 1)
 
     # Vertex colors from generated texture if available
     has_gen_colors = mesh.vertex_colors is not None
@@ -597,9 +1050,11 @@ def project_image_to_mesh_texture(
         gen_vc = np.full((len(verts), 3), 0.7, dtype=np.float32)
 
     # Fast Triangle-level UV Rasterization
+    skipped_invalid_faces = 0
     for face in faces:
         v_idx = face
         f_uv = (uvs[v_idx] * (atlas_size - 1)).astype(np.int32)
+        f_uv[:, 1] = (atlas_size - 1) - f_uv[:, 1]
         f_norms = normals[v_idx]
 
         # Normal alignment with front camera (+Z direction)
@@ -608,8 +1063,13 @@ def project_image_to_mesh_texture(
         front_weight = max(nz_mean, 0.0) ** 1.2
 
         # Sample projected pixel from high-res input image
-        px = int(np.clip(v_sx[v_idx].mean(), 0, img_w - 1))
-        py = int(np.clip(v_sy[v_idx].mean(), 0, img_h - 1))
+        projected_x = float(v_sx[v_idx].mean())
+        projected_y = float(v_sy[v_idx].mean())
+        if not np.isfinite(projected_x) or not np.isfinite(projected_y):
+            skipped_invalid_faces += 1
+            continue
+        px = int(np.clip(projected_x, 0, img_w - 1))
+        py = int(np.clip(projected_y, 0, img_h - 1))
 
         c_projected = img_rgb[py, px]
         m_val = float(mask_np[py, px]) if mask_np is not None else 1.0
@@ -626,6 +1086,13 @@ def project_image_to_mesh_texture(
         color_rgba = [float(c_final[0]), float(c_final[1]), float(c_final[2]), 1.0]
         cv2.fillPoly(base_color, [pts], color_rgba)
         cv2.fillPoly(tex_weight, [pts], [1.0])
+
+    if skipped_invalid_faces:
+        logger.warning("Skipped %d faces with non-finite projected coordinates", skipped_invalid_faces)
+    if not np.any(tex_weight > 0.5):
+        raise FloatingPointError(
+            "Texture projection produced no valid UV samples; check mesh vertices and UV coordinates"
+        )
 
     # 5. Dilation / Seam Inpainting (eliminate black UV seams)
     if edge_dilation > 0:
@@ -660,12 +1127,19 @@ def project_image_to_mesh_texture(
 
     # 7. Metallic-Roughness & Ambient Occlusion Map
     # GLTF standard: Green = Roughness, Blue = Metallic, Red = Occlusion (AO)
-    mr_map = np.zeros((atlas_size, atlas_size, 3), dtype=np.float32)
-    mr_map[..., 0] = 1.0  # AO = 1.0 (no shadow)
-    mr_map[..., 1] = np.clip(roughness_default, 0.04, 1.0)  # Roughness
-    mr_map[..., 2] = np.clip(metallic_default, 0.0, 1.0)   # Metallic
+    preserve_generated_mr = mesh.metallic_roughness_map is not None
+    if preserve_generated_mr:
+        mr_map = np.asarray(mesh.metallic_roughness_map, dtype=np.float32)
+        if mr_map.shape[:2] != (atlas_size, atlas_size):
+            mr_map = cv2.resize(mr_map, (atlas_size, atlas_size), interpolation=cv2.INTER_LINEAR)
+        mr_map = np.clip(mr_map[..., :3], 0.0, 1.0)
+    else:
+        mr_map = np.zeros((atlas_size, atlas_size, 3), dtype=np.float32)
+        mr_map[..., 0] = 1.0  # AO = 1.0 (no shadow)
+        mr_map[..., 1] = np.clip(roughness_default, 0.04, 1.0)  # Roughness
+        mr_map[..., 2] = np.clip(metallic_default, 0.0, 1.0)   # Metallic
 
-    if ambient_occlusion:
+    if ambient_occlusion and not preserve_generated_mr:
         # Estimate AO from mesh vertex curvature & normal variance
         ao_map = np.full((atlas_size, atlas_size), 0.95, dtype=np.float32)
         # Deepen cavities based on image luminance shadows
@@ -727,6 +1201,7 @@ def bake_material_maps(mesh: Trellis2Mesh, material_values: np.ndarray, size: in
     # Triangle-based rasterization
     for face in mesh.faces:
         f_uv = (uv[face] * (size - 1)).astype(np.int32)
+        f_uv[:, 1] = (size - 1) - f_uv[:, 1]
         c_mean = rgb[face].mean(axis=0)
         a_mean = float(alpha[face].mean())
         r_mean = float(roughness[face].mean())
@@ -769,11 +1244,38 @@ def export_glb(
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Build trimesh object
+    vertices = np.asarray(mesh.vertices, dtype=np.float32)
+    faces = np.asarray(mesh.faces, dtype=np.int32)
+    if mesh.uv_coords is not None and len(mesh.uv_coords) != len(vertices):
+        raise ValueError(
+            f"Cannot export texture: {len(mesh.uv_coords)} UV coordinates for "
+            f"{len(vertices)} vertices"
+        )
+    normals = None if mesh.vertex_normals is None else np.asarray(mesh.vertex_normals, dtype=np.float32)
+    if normals is not None and len(normals) == len(vertices) and len(faces):
+        # Native shape-only output can contain face winding opposite to its
+        # decoded vertex normals (253k faces in the reported model). Correct
+        # only index order; positions, UV indices and topology stay unchanged.
+        triangles = vertices[faces]
+        face_cross = np.cross(
+            triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0],
+        )
+        average_normal = normals[faces].mean(axis=1)
+        flip = np.einsum("ij,ij->i", face_cross, average_normal) < 0
+        if np.any(flip):
+            faces = faces.copy()
+            faces[flip] = faces[flip][:, [0, 2, 1]]
+            logger.info("Corrected winding for %d GLB faces", int(flip.sum()))
+
+    # Never let Trimesh merge/reindex vertices behind the UV array. Its default
+    # process=True reduced a native mesh from 869051 to 868235 vertices, after
+    # which TEXCOORD_0 was silently omitted from the GLB.
     tm = trimesh.Trimesh(
-        vertices=mesh.vertices,
-        faces=mesh.faces,
-        vertex_normals=mesh.vertex_normals,
+        vertices=vertices,
+        faces=faces,
+        vertex_normals=normals,
+        process=False,
+        validate=False,
     )
 
     # Apply vertex colors if available
@@ -798,7 +1300,16 @@ def export_glb(
                 if mesh.texture_map.max() <= 1.0
                 else mesh.texture_map.astype(np.uint8)
             )
-            kwargs = {"baseColorTexture": tex_img}
+            kwargs = {
+                "name": "Trellis2_PBR",
+                "baseColorTexture": tex_img,
+                # Native FlexiDualGrid output can contain locally inconsistent
+                # winding. Two-sided rendering avoids apparent holes in Blender
+                # without moving a vertex or rewriting topology.
+                "doubleSided": True,
+                "metallicFactor": 1.0,
+                "roughnessFactor": 1.0,
+            }
             if mesh.metallic_roughness_map is not None:
                 kwargs["metallicRoughnessTexture"] = Image.fromarray(
                     (np.clip(mesh.metallic_roughness_map, 0, 1) * 255).astype(np.uint8)
@@ -820,6 +1331,36 @@ def export_glb(
     glb_data = tm.export(file_type="glb")
     if isinstance(glb_data, str):
         glb_data = glb_data.encode("utf-8")
+    if mesh.has_texture:
+        import json
+        import struct
+
+        json_length, json_kind = struct.unpack("<I4s", glb_data[12:20])
+        if json_kind != b"JSON":
+            raise RuntimeError("GLB export did not contain a JSON scene chunk")
+        document = json.loads(glb_data[20:20 + json_length].decode("utf-8").rstrip("\0 "))
+        primitives = [
+            primitive
+            for gltf_mesh in document.get("meshes", [])
+            for primitive in gltf_mesh.get("primitives", [])
+        ]
+        if not primitives or any("TEXCOORD_0" not in item.get("attributes", {}) for item in primitives):
+            raise RuntimeError("GLB texture export lost TEXCOORD_0; refusing an untextured file")
+        if any("material" not in item for item in primitives):
+            raise RuntimeError("GLB texture export lost its material assignment")
+        materials = document.get("materials", [])
+        if not materials or not document.get("textures") or not document.get("images"):
+            raise RuntimeError("GLB texture export did not embed PBR material images")
+        for primitive in primitives:
+            material = materials[primitive["material"]]
+            pbr = material.get("pbrMetallicRoughness", {})
+            if "baseColorTexture" not in pbr:
+                raise RuntimeError("GLB PBR material lost its Base Color image node")
+            if mesh.metallic_roughness_map is not None and "metallicRoughnessTexture" not in pbr:
+                raise RuntimeError("GLB PBR material lost its Metallic/Roughness image node")
+            if mesh.normal_map is not None and "normalTexture" not in material:
+                raise RuntimeError("GLB PBR material lost its Normal Map image node")
+
     output_path.write_bytes(glb_data)
     logger.info("Exported GLB: %s (%d verts, %d faces, %.2f KB)", output_path, mesh.num_vertices, mesh.num_faces, len(glb_data)/1024)
     return str(output_path.resolve())
@@ -1035,6 +1576,70 @@ def render_preview(
         screen = np.empty((len(view), 2), dtype=np.int32)
         screen[:, 0] = np.rint(xy[:, 0] * scale + (W - 1) * 0.5).astype(np.int32)
         screen[:, 1] = np.rint(-xy[:, 1] * scale + (H - 1) * 0.5).astype(np.int32)
+
+        # Iterating over millions of tiny triangles in Python can keep a
+        # completed native job looking frozen for many minutes. Dense native
+        # meshes already contain far more vertices than preview pixels, so a
+        # vectorized depth splat produces a stable UI preview in bounded time.
+        if len(faces) > 100_000:
+            logger.info(
+                "Using vectorized dense-mesh preview for %d vertices / %d faces",
+                len(view), len(faces),
+            )
+            valid = (
+                (screen[:, 0] >= 0) & (screen[:, 0] < W)
+                & (screen[:, 1] >= 0) & (screen[:, 1] < H)
+            )
+            pixels = screen[valid, 1] * W + screen[valid, 0]
+            depth_buffer = np.full(H * W, -np.inf, dtype=np.float32)
+            np.maximum.at(depth_buffer, pixels, view[valid, 2])
+            depth_buffer = depth_buffer.reshape(H, W)
+            occupied = np.isfinite(depth_buffer)
+            if occupied.any():
+                visible_depth = depth_buffer[occupied]
+                z_min, z_max = float(visible_depth.min()), float(visible_depth.max())
+                normalized = np.zeros((H, W), dtype=np.float32)
+                normalized[occupied] = (
+                    (visible_depth - z_min) / max(z_max - z_min, 1e-6)
+                )
+                try:
+                    import cv2
+                    kernel = np.ones((3, 3), dtype=np.uint8)
+                    mask = cv2.morphologyEx(
+                        occupied.astype(np.uint8), cv2.MORPH_CLOSE, kernel, iterations=2,
+                    )
+                    mask = cv2.dilate(mask, kernel, iterations=1).astype(bool)
+                    normalized = cv2.dilate(normalized, kernel, iterations=2)
+                    gx = cv2.Sobel(normalized, cv2.CV_32F, 1, 0, ksize=3)
+                    gy = cv2.Sobel(normalized, cv2.CV_32F, 0, 1, ksize=3)
+                    lighting = np.clip(0.72 - 0.12 * gx + 0.08 * gy + 0.12 * normalized, 0.25, 1.0)
+                    shade = (0.55 + 0.45 * lighting)[..., None]
+                    if mesh.vertex_colors is not None:
+                        colors = np.asarray(mesh.vertex_colors, dtype=np.float32)[valid, :3]
+                        if colors.max(initial=0.0) > 1.0:
+                            colors = colors / 255.0
+                        order = np.lexsort((view[valid, 2], pixels))
+                        ordered_pixels = pixels[order]
+                        last = np.r_[ordered_pixels[1:] != ordered_pixels[:-1], True]
+                        chosen = order[last]
+                        color_buffer = np.zeros((H * W, 3), dtype=np.float32)
+                        color_buffer[pixels[chosen]] = colors[chosen]
+                        color_buffer = color_buffer.reshape(H, W, 3)
+                        for channel in range(3):
+                            color_buffer[..., channel] = cv2.dilate(
+                                color_buffer[..., channel], kernel, iterations=2,
+                            )
+                        rgb = np.clip(color_buffer * shade, 0.0, 1.0)
+                        img[mask, :3] = (rgb[mask] * 255).astype(np.uint8)
+                    else:
+                        gray = (70 + 170 * lighting).astype(np.uint8)
+                        img[mask, 0] = (gray[mask].astype(np.float32) * 0.72).astype(np.uint8)
+                        img[mask, 1] = (gray[mask].astype(np.float32) * 0.86).astype(np.uint8)
+                        img[mask, 2] = gray[mask]
+                except ImportError:
+                    shade = (70 + 170 * normalized).astype(np.uint8)
+                    img[occupied, :3] = shade[occupied, None]
+            return img
 
         tri = view[faces]
         normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])

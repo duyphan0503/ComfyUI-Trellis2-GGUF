@@ -231,41 +231,92 @@ class Trellis2ModelManager:
         local_path = self.resolve_local_path(remote_path)
         subfolder, filename = _split_remote_path(remote_path)
 
-        # Check standard ComfyUI and custom model directories first to avoid redownloads
-        comfy_models = Path("/media/dp/DP/ComfyUI/models")
-        possible_paths = [
-            local_path,
-            Path(self.base_path) / "diffusion_models" / "trellis2-gguf" / filename,
-            Path(self.base_path) / "diffusion_models" / remote_path,
-            Path(self.base_path) / "Trellis2" / filename,
-            Path(self.base_path) / "Trellis2" / remote_path,
-            comfy_models / "diffusion_models" / "trellis2-gguf" / filename,
-            comfy_models / "diffusion_models" / remote_path,
-            comfy_models / "Trellis2" / filename,
-            comfy_models / "Trellis2" / remote_path,
+        # Collect candidate search directories
+        search_roots = [
+            Path(self.cache_dir),
+            Path(self.base_path),
+            Path(__file__).resolve().parent / "models",
         ]
-        if subfolder:
-            possible_paths.append(comfy_models / "Trellis2" / subfolder / filename)
+        try:
+            import folder_paths
+            comfy_models = Path(folder_paths.models_dir)
+            if comfy_models not in search_roots:
+                search_roots.append(comfy_models)
+            for key in ("diffusion_models", "checkpoints", "unet", "trellis2_gguf"):
+                try:
+                    for p in folder_paths.get_folder_paths(key):
+                        path_obj = Path(p)
+                        if path_obj not in search_roots:
+                            search_roots.append(path_obj)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
+        possible_paths = [local_path]
+        for root in search_roots:
+            possible_paths.extend([
+                root / remote_path,
+                root / filename,
+                root / "Trellis2" / remote_path,
+                root / "Trellis2" / filename,
+                root / "diffusion_models" / "trellis2-gguf" / filename,
+                root / "diffusion_models" / remote_path,
+                root / "diffusion_models" / filename,
+                root / "trellis2-native" / "models" / filename,
+                root / "trellis2-ilintar-q4" / "q4" / filename,
+            ])
+            if subfolder:
+                possible_paths.extend([
+                    root / "Trellis2" / subfolder / filename,
+                    root / subfolder / filename,
+                ])
+
+        # De-duplicate while preserving order
+        seen_paths = set()
+        unique_paths = []
         for p in possible_paths:
+            resolved_str = str(p.resolve()) if p.exists() else str(p)
+            if resolved_str not in seen_paths:
+                seen_paths.add(resolved_str)
+                unique_paths.append(p)
+
+        for p in unique_paths:
             if _is_valid_file(p):
-                logging.getLogger("Trellis2.ModelManager").info(f"Using existing asset found at: {p}")
+                logging.getLogger("Trellis2.ModelManager").info(f"Using existing local asset found at: {p}")
                 return str(p)
 
+        # Try searching Hugging Face local cache offline without any HTTP requests
+        if hf_hub_download is not None:
+            try:
+                cached = hf_hub_download(
+                    repo_id=self.GGUF_REPO,
+                    filename=filename,
+                    subfolder=subfolder,
+                    local_dir=str(self.cache_dir),
+                    local_files_only=True,
+                )
+                if _is_valid_file(Path(cached)):
+                    logging.getLogger("Trellis2.ModelManager").info(f"Using local Hugging Face cache asset: {cached}")
+                    return str(cached)
+            except Exception:
+                pass
+
         if not download_missing:
-            raise FileNotFoundError(f"Missing Trellis2 asset: {remote_path}")
+            raise FileNotFoundError(
+                f"Missing Trellis2 asset: {remote_path}. "
+                f"Searched paths:\n" + "\n".join(f"  - {p}" for p in unique_paths[:10])
+            )
 
         if hf_hub_download is None:
             return _download_from_hf_http(self.GGUF_REPO, remote_path, local_path)
 
-        subfolder, filename = _split_remote_path(remote_path)
         try:
             downloaded = hf_hub_download(
                 repo_id=self.GGUF_REPO,
                 filename=filename,
                 subfolder=subfolder,
                 local_dir=str(self.cache_dir),
-                local_dir_use_symlinks=False,
             )
         except Exception as exc:
             raise RuntimeError(

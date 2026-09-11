@@ -27,7 +27,7 @@
       "order": 1,
       "mode": 0,
       "properties": {"Node name for S&R": "Trellis2IlintarQ4Native"},
-      "widgets_values": [42, "Q4_K_M", true, 1024, 8192, "birefnet", "xatlas", "ilintar_q4"],
+      "widgets_values": [42, "Q4_K_M", true, 1024, 8192, "birefnet", "xatlas", "ilintar_q4", true],
       "inputs": [
         {"name": "image", "type": "IMAGE", "link": 1}
       ],

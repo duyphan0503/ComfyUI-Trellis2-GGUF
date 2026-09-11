@@ -14,6 +14,9 @@ from typing import Dict
 import numpy as np
 
 
+LOCAL_MODELS_ROOT = Path(__file__).resolve().parent.parent / "models" / "Trellis2"
+
+
 FLOW_NAMES = {
     "ss_flow.gguf": "ss_flow_img_dit_1_3B_64_bf16_{quant}.gguf",
     "shape_flow_512.gguf": "slat_flow_img2shape_dit_1_3B_512_bf16_{quant}.gguf",
@@ -48,10 +51,35 @@ FLOW_RUNTIME_KEYS = {
 }
 
 
+def _required_flow_outputs(resolution: int) -> set[str]:
+    """Return every flow used by the native runtime at a target resolution.
+
+    The 1024 pipeline is a cascade: it runs the 512 low-resolution flow first,
+    then upsamples through the 1024 flow.  Both model families therefore have
+    to be present in a 1024 profile.
+    """
+    outputs = {"ss_flow.gguf", "shape_flow_512.gguf", "tex_flow_512.gguf"}
+    if resolution == 1024:
+        outputs.update({"shape_flow_1024.gguf", "tex_flow_1024.gguf"})
+    return outputs
+
+
 def _require(path: Path, label: str) -> Path:
     if not path.is_file() or path.stat().st_size < 1024:
         raise FileNotFoundError(f"Aero-Ex {label} is missing or incomplete: {path}")
     return path
+
+
+def _resolve_aero_asset(aero: Path, relative: str, label: str) -> Path:
+    """Resolve immutable support assets from ComfyUI or the local node bundle."""
+    candidates = (aero / relative, LOCAL_MODELS_ROOT / relative)
+    for candidate in candidates:
+        if candidate.is_file() and candidate.stat().st_size >= 1024:
+            return candidate
+    raise FileNotFoundError(
+        f"Aero-Ex {label} is missing or incomplete. Checked: "
+        + ", ".join(str(path) for path in candidates)
+    )
 
 
 def _add_tensor(writer, name: str, array: np.ndarray) -> None:
@@ -184,20 +212,43 @@ def _find_flow(
     models_root: Path, aero: Path, filename: str, family: str,
     download_missing: bool,
 ) -> Path:
-    candidates = (
-        models_root / "diffusion_models" / "trellis2-gguf" / filename,
+    candidates = [
         aero / family / filename,
         aero / filename,
-    )
+        models_root / "diffusion_models" / "trellis2-gguf" / filename,
+        models_root / "diffusion_models" / filename,
+        models_root / "Trellis2" / family / filename,
+        models_root / "Trellis2" / filename,
+        models_root / "trellis2-native" / "models" / filename,
+        models_root / "trellis2-ilintar-q4" / "q4" / filename,
+        Path(__file__).resolve().parent.parent / "models" / "Trellis2" / family / filename,
+        Path(__file__).resolve().parent.parent / "models" / "Trellis2" / filename,
+    ]
     for candidate in candidates:
         if candidate.is_file() and candidate.stat().st_size > 1024:
             return candidate
+
+    # Try local cache without any network request
+    try:
+        from huggingface_hub import hf_hub_download
+        cached = hf_hub_download(
+            repo_id="Aero-Ex/Trellis2-GGUF",
+            filename=f"{family}/{filename}",
+            local_dir=str(aero),
+            local_files_only=True,
+        )
+        if Path(cached).is_file() and Path(cached).stat().st_size > 1024:
+            return Path(cached)
+    except Exception:
+        pass
+
     if download_missing:
         try:
             from huggingface_hub import hf_hub_download
             return Path(hf_hub_download(
-                repo_id="Aero-Ex/Trellis2-GGUF", filename=f"{family}/{filename}",
-                local_dir=str(aero), local_dir_use_symlinks=False,
+                repo_id="Aero-Ex/Trellis2-GGUF",
+                filename=f"{family}/{filename}",
+                local_dir=str(aero),
             ))
         except Exception as exc:
             raise RuntimeError(f"Failed to download Aero-Ex {family}/{filename}: {exc}") from exc
@@ -211,18 +262,44 @@ def _ensure_texture_repair_source(
     aero: Path, resolution: int, download_missing: bool,
 ) -> Path:
     relative = f"texture/slat_flow_imgshape2tex_dit_1_3B_{resolution}_bf16_fp8.safetensors"
-    local = aero / relative
-    if local.is_file() and local.stat().st_size > 1024:
-        return local
+    filename = f"slat_flow_imgshape2tex_dit_1_3B_{resolution}_bf16_fp8.safetensors"
+    candidates = [
+        aero / relative,
+        aero / filename,
+        aero.parent / "diffusion_models" / "trellis2-gguf" / filename,
+        aero.parent / "Trellis2" / relative,
+        aero.parent / "Trellis2" / filename,
+        Path(__file__).resolve().parent.parent / "models" / "Trellis2" / relative,
+        Path(__file__).resolve().parent.parent / "models" / "Trellis2" / filename,
+    ]
+    for candidate in candidates:
+        if candidate.is_file() and candidate.stat().st_size > 1024:
+            return candidate
+
+    # Try local cache without network request
+    try:
+        from huggingface_hub import hf_hub_download
+        cached = hf_hub_download(
+            repo_id="Aero-Ex/Trellis2-GGUF",
+            filename=relative,
+            local_dir=str(aero),
+            local_files_only=True,
+        )
+        if Path(cached).is_file() and Path(cached).stat().st_size > 1024:
+            return Path(cached)
+    except Exception:
+        pass
+
     if not download_missing:
         raise FileNotFoundError(
-            f"Texture integrity repair source is missing: {local}"
+            f"Texture integrity repair source is missing: {aero / relative}"
         )
     try:
         from huggingface_hub import hf_hub_download
         downloaded = hf_hub_download(
-            repo_id="Aero-Ex/Trellis2-GGUF", filename=relative,
-            local_dir=str(aero), local_dir_use_symlinks=False,
+            repo_id="Aero-Ex/Trellis2-GGUF",
+            filename=relative,
+            local_dir=str(aero),
         )
     except Exception as exc:
         raise RuntimeError(
@@ -315,13 +392,15 @@ def prepare_aero_native_models(
     profile = cache / f"{quantization}_{resolution}"
 
     for output, (relative, architecture, sparse) in DECODER_SOURCES.items():
-        source = _require(aero / relative, output)
+        source = _resolve_aero_asset(aero, relative, output)
         _write_gguf_atomic(cache / output, architecture, _decoder_tensors(source, sparse), source)
 
-    dino_source = _require(aero / "Vision/dinov3-vitl16-pretrain-lvd1689m.safetensors", "DINOv3")
+    dino_source = _resolve_aero_asset(
+        aero, "Vision/dinov3-vitl16-pretrain-lvd1689m.safetensors", "DINOv3",
+    )
     _write_gguf_atomic(cache / "dinov3.gguf", "dinov3-vitl16", _dinov3_tensors(dino_source), dino_source)
 
-    required_flow_outputs = {"ss_flow.gguf", f"shape_flow_{resolution}.gguf", f"tex_flow_{resolution}.gguf"}
+    required_flow_outputs = _required_flow_outputs(resolution)
     for output, template in FLOW_NAMES.items():
         if output not in required_flow_outputs:
             continue
@@ -359,9 +438,9 @@ def validate_aero_profile(profile: str | Path, resolution: int = 512) -> Dict[st
 
     profile = Path(profile)
     expected = dict(EXPECTED_TENSOR_COUNTS)
-    if resolution != 512:
-        expected[f"shape_flow_{resolution}.gguf"] = expected.pop("shape_flow_512.gguf")
-        expected[f"tex_flow_{resolution}.gguf"] = expected.pop("tex_flow_512.gguf")
+    if resolution == 1024:
+        expected["shape_flow_1024.gguf"] = expected["shape_flow_512.gguf"]
+        expected["tex_flow_1024.gguf"] = expected["tex_flow_512.gguf"]
     audited: Dict[str, int] = {}
     for filename, expected_count in expected.items():
         path = _require(profile / filename, filename)

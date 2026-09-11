@@ -63,16 +63,18 @@ models/
 | **Trellis-2 Image Preprocessor** | Removes background (white/black/solid), centers and pads subject. |
 | **Trellis-2 Image Encoder (DINOv3)** | Extracts dense patch conditioning features from input image. |
 | **Trellis-2 Sparse Structure (Stage 1)** | Generates 3D sparse structure / occupancy grid from image features. |
-| **Trellis-2 Shape Generation (Stage 2)** | **(Node tạo Shape)** Generates 3D shape latents & geometric triangle mesh. |
+| **Trellis-2 Shape Generation (Stage 2)** | **(Node tạo Shape)** Generates geometry plus a native multi-view PBR atlas by default, including inferred rear/side appearance. |
 | **Trellis-2 Texture Generation (Stage 3)** | **(Node tạo Texture)** Generates 3D PBR materials from shape latents. |
-| **Trellis-2 Texture Projector & PBR Baker** | **(Ultra Crisp Texture)** Projects high-res input photo onto 3D mesh with angle attenuation, tangent-space normal maps, and 1024/2048/4096 PBR maps. |
+| **Trellis-2 Texture Projector & PBR Baker** | **(Ultra Crisp Texture)** Preserves the native rear/side PBR atlas and ray-bakes source detail only onto the first visible face surface for sharper eyes, nose, and lips. |
 | **Trellis-2 UV Unwrap** | Smart multi-chart UV unwrapping and atlas packing. |
 | **Trellis-2 PBR Material Adjust** | Fine-tunes metallic, roughness, normal depth, brightness, contrast, and saturation. |
 | **Trellis-2 Mesh Post-Process** | Laplacian smoothing, hole filling, watertight cleanup, face simplification. |
 | **Trellis-2 GLB Export** | Exports textured GLB model and outputs live 3D preview image in ComfyUI. |
 | **Trellis-2 OBJ Export** | Exports Wavefront OBJ + MTL + high-res PNG textures. |
 
-Workflow file: `workflows/trellis2_modular_pipeline.json`
+Diagnostic modular workflow: `workflows/trellis2_full_pipeline.json`. The former
+`trellis2_modular_pipeline.json` entry now routes to native production so an old
+bookmark cannot silently generate the low-fidelity compatibility mesh.
 
 5. Restart ComfyUI.
 
@@ -87,6 +89,13 @@ base color, metallic, roughness and alpha. This profile does not generate or
 claim a normal map. Missing runtime/models, GPU fallback, or a failed native
 stage causes the node to fail instead of fabricating output.
 
+`photo_match_front` is enabled by default. Front-facing polygons use a separate
+planar UV region sourced from the BiRefNet cutout, preserving eyes, nostrils,
+lips, hairline, nipples, navel, and other identity details without flattening
+the generated geometry. Side and rear polygons retain the native decoded PBR
+atlas. Disable it when a fully generative, view-independent material is more
+important than matching the input view.
+
 The first run builds `models/Trellis2/native_cache/<quant>_512`. Flow GGUF
 quantized blocks are copied byte-for-byte while ten official tensor names are
 adapted for the native runtime. Decoder and DINOv3 safetensors are repackaged as
@@ -95,7 +104,10 @@ artifacts contain zeroed learned tensors; the adapter detects and restores them
 from the matching Aero-Ex FP8 checkpoint and records the repair count in
 `production_summary`.
 
-Load `workflows/trellis2_native_production_rtx3050.json`.
+Load `workflows/trellis2_native_production_rtx3050.json`. Inspect the result in
+its connected `Preview3D` node; the production node's IMAGE output is a
+geometry-only validation preview and intentionally does not display the PBR
+texture.
 
 ### Direct ilintar Q4 workflow
 
@@ -108,6 +120,30 @@ It expects the files from
 files, `dinov3.gguf`, and `birefnet.gguf`. This path does not use the Aero
 adapter or generic `ComfyUI-GGUF`, because those loaders do not implement the
 Trellis sparse decoder topology.
+
+### ⚠️ Human Max (experimental, single front image)
+
+`Trellis2HumanMaxQuality` is an experimental TRELLIS profile, not a
+human-parametric reconstruction system. It runs
+four deterministic geometry-only 1024 candidates, scores their aligned front
+silhouette, boundary, and anatomical width profile, and decodes texture only
+for the winning seed. Expect a substantially longer run than Native Production.
+It can improve selection among TRELLIS candidates, but a high silhouette score
+does not guarantee correct facial anatomy, body depth, or perceptual identity.
+Do not treat its numeric report as a production-quality claim. The mandatory
+native 300K-face QEM/remesh may reduce aligned silhouette IoU by
+at most 0.02 versus the dense winning candidate; a larger loss fails the job.
+
+The winning native UV/PBR material is refined through an Embree visibility
+pass. Source pixels can modify only the first triangle hit by the front camera;
+occluded, side, rear, and low-confidence boundary texels remain native. The
+refiner preserves geometry and UV indices, does not fabricate a normal map,
+sets observed skin metallic to zero, and caps the final GLB at 50 MiB.
+
+The first run downloads the pinned MediaPipe Pose Landmarker Heavy and Face
+Landmarker tasks into `models/trellis2-quality/mediapipe` and verifies their
+SHA-256 checksums. Disable `download_aux_models` for offline use after those
+files and the Aero-Ex 1024 profile have been cached.
 
 ### ✅ Trellis-2 Production Preflight
 
@@ -133,7 +169,11 @@ Extracts dense patch features from input image using DINOv3 ViT-L/16.
 Generates a 3D occupancy grid from image features.
 
 ### 🗿 Trellis-2 Shape Generation (Stage 2)
-Generates shape latents and extracts a triangle mesh.
+Generates and extracts the triangle mesh. Keep `generate_native_texture=true`
+(the default) in the modular Shape → Texture Projector workflow: the native
+texture flow infers unseen rear/side surfaces and xatlas creates non-overlapping
+UV islands. Disabling it produces a geometry-only mesh; the projector will not
+repeat the front photograph onto the rear as a fallback.
 
 ### 🎨 Trellis-2 Texture Generation (Stage 3, diagnostic)
 Produces coordinate-preserving compatibility material output. Use the native
